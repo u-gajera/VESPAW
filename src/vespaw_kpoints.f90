@@ -393,8 +393,8 @@ END MODULE SYMMETRY_MODULE
       REAL(8)               :: T(3),TMAX
       INTEGER(4)            :: M(3,3),IROTX(3,3,NOPX),MAPX(NAT,NOPX),MAP1(NAT)
       REAL(8)               :: TAUX(3,NOPX)
-      INTEGER(4)            :: I1,I2,I3,I4,I5,I6,I7,I8,I9,IAT,JAT,KAT,IOP,DET
-      LOGICAL(4)            :: TOK,TFOUND
+      INTEGER(4)            :: I1,I2,I3,I4,I5,I6,I7,I8,I9,IAT,JAT,KAT,IOP,DET,KOP,NOPCUR
+      LOGICAL(4)            :: TOK,TFOUND,TADDED,TMATCH
 !     **************************************************************************
       CALL LIB$INVERTR8(3,RBAS,RBINV)
       X=MATMUL(RBINV,R)
@@ -447,6 +447,42 @@ END MODULE SYMMETRY_MODULE
           MAPX(:,NOP)=MAP1
         ENDDO
       ENDDO; ENDDO; ENDDO; ENDDO; ENDDO; ENDDO; ENDDO; ENDDO; ENDDO
+!     == GROUP CLOSURE IN CASE {-1,0,1} SEARCH MISSED +/-2 MATRICES =========
+      TADDED=.TRUE.
+      DO WHILE(TADDED)
+        TADDED=.FALSE.
+        NOPCUR=NOP
+        DO I1=1,NOPCUR
+          DO I2=1,NOPCUR
+            M=MATMUL(IROTX(:,:,I1),IROTX(:,:,I2))
+            T=MATMUL(REAL(IROTX(:,:,I1),KIND=8),TAUX(:,I2))+TAUX(:,I1)
+            T=T-FLOOR(T+TOL)
+            TMATCH=.FALSE.
+            DO KOP=1,NOP
+              IF(MAXVAL(ABS(M-IROTX(:,:,KOP))).NE.0) CYCLE
+              D=T-TAUX(:,KOP)
+              D=D-NINT(D)
+              IF(MAXVAL(ABS(D)).LT.TOL) THEN
+                TMATCH=.TRUE.
+                EXIT
+              END IF
+            ENDDO
+            IF(.NOT.TMATCH) THEN
+              NOP=NOP+1
+              IF(NOP.GT.NOPX) THEN
+                CALL ERROR$MSG('TOO MANY SYMMETRY OPERATIONS')
+                CALL ERROR$STOP('SYMMETRY$FIND')
+              END IF
+              IROTX(:,:,NOP)=M
+              TAUX(:,NOP)=T
+              DO IAT=1,NAT
+                MAPX(IAT,NOP)=MAPX(MAPX(IAT,I2),I1)
+              ENDDO
+              TADDED=.TRUE.
+            END IF
+          ENDDO
+        ENDDO
+      ENDDO
       IF(ALLOCATED(IROT)) DEALLOCATE(IROT,TAU,CROT,MAPAT)
       ALLOCATE(IROT(3,3,NOP),TAU(3,NOP),CROT(3,3,NOP),MAPAT(NAT,NOP))
       IROT=IROTX(:,:,1:NOP)
@@ -472,18 +508,31 @@ END MODULE SYMMETRY_MODULE
       INTEGER(4),ALLOCATABLE :: IIO(:,:,:)
       REAL(8)                :: DUMMYRBAS(3,3),A(3,3),AINV(3,3)
       REAL(8)   ,ALLOCATABLE :: XKA(:,:),WKA(:)
-      INTEGER(4)             :: IOP,NK0
+      INTEGER(4)             :: IOP,JOP,NPG,NK0,M(3,3)
+      LOGICAL(4)             :: TDUP
 !     **************************************************************************
       ALLOCATE(IIO(3,3,NOP))
+      NPG=0
       DO IOP=1,NOP
         A=REAL(IROT(:,:,IOP),KIND=8)
         CALL LIB$INVERTR8(3,A,AINV)
-        IIO(:,:,IOP)=NINT(TRANSPOSE(AINV))
+        M=NINT(TRANSPOSE(AINV))
+        TDUP=.FALSE.
+        DO JOP=1,NPG
+          IF(MAXVAL(ABS(IIO(:,:,JOP)-M)).EQ.0) THEN
+            TDUP=.TRUE.
+            EXIT
+          END IF
+        ENDDO
+        IF(.NOT.TDUP) THEN
+          NPG=NPG+1
+          IIO(:,:,NPG)=M
+        END IF
       ENDDO
       DUMMYRBAS(:,1)=(/1.D0,0.D0,0.D0/)
       DUMMYRBAS(:,2)=(/0.D0,1.D0,0.D0/)
       DUMMYRBAS(:,3)=(/0.D0,0.D0,1.D0/)
-      CALL BRILLOUIN$MSHSYM(DUMMYRBAS,NKDIV,ISHIFT,TINV,NOP,IIO)
+      CALL BRILLOUIN$MSHSYM(DUMMYRBAS,NKDIV,ISHIFT,TINV,NPG,IIO(:,:,1:NPG))
       DEALLOCATE(IIO)
       IF(ALLOCATED(XK)) DEALLOCATE(XK)
       IF(ALLOCATED(WKPT)) DEALLOCATE(WKPT)
@@ -745,11 +794,11 @@ END MODULE SYMMETRY_MODULE
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)    :: LMNXX,NDIMD,NAT
       COMPLEX(8),INTENT(INOUT) :: DENMAT(LMNXX,LMNXX,NDIMD,NAT)
-      INTEGER(4),PARAMETER     :: LMX=16      ! L<=3
+      INTEGER(4)               :: LMX,LMAX
       COMPLEX(8),ALLOCATABLE   :: DSUM(:,:,:,:)
-      REAL(8)   ,ALLOCATABLE   :: U(:,:)
+      REAL(8)   ,ALLOCATABLE   :: U(:,:),YLMROT(:,:)
       INTEGER(4),ALLOCATABLE   :: ISPECIES(:),LOX(:)
-      REAL(8)                  :: YLMROT(LMX,LMX),C(3,3),DET,SGN
+      REAL(8)                  :: C(3,3),DET,SGN
       INTEGER(4)               :: IOP,IAT,JAT,ISP,LNX,LMNX,LN,L,LMN,IDIM
 !     **************************************************************************
       IF(NOP.LE.1) RETURN
@@ -759,6 +808,19 @@ END MODULE SYMMETRY_MODULE
       END IF
       ALLOCATE(ISPECIES(NAT))
       CALL ATOMLIST$GETI4A('ISPECIES',0,NAT,ISPECIES)
+      LMAX=3
+      DO IAT=1,NAT
+        ISP=ISPECIES(IAT)
+        CALL SETUP$ISELECT(ISP)
+        CALL SETUP$GETI4('LNX',LNX)
+        ALLOCATE(LOX(LNX))
+        CALL SETUP$GETI4A('LOX',LNX,LOX)
+        CALL SETUP$UNSELECT()
+        LMAX=MAX(LMAX,MAXVAL(LOX))
+        DEALLOCATE(LOX)
+      ENDDO
+      LMX=(LMAX+1)**2
+      ALLOCATE(YLMROT(LMX,LMX))
       ALLOCATE(DSUM(LMNXX,LMNXX,NDIMD,NAT))
       DSUM=(0.D0,0.D0)
       DO IOP=1,NOP
@@ -794,7 +856,7 @@ END MODULE SYMMETRY_MODULE
         ENDDO
       ENDDO
       DENMAT=CMPLX(REAL(DSUM,KIND=8)/REAL(NOP,KIND=8),0.D0,KIND=8)
-      DEALLOCATE(DSUM,ISPECIES)
+      DEALLOCATE(DSUM,ISPECIES,YLMROT)
       RETURN
       END
 !

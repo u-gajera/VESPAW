@@ -77,10 +77,10 @@ TYPE THIS_TYPE
   REAL(8)                :: RBAS(3,3) ! REAL SPACE LATTICE VECTORS
   INTEGER(4)             :: NKDIV(3)
   INTEGER(4)             :: ISHIFT(3)
-  REAL(8)       ,POINTER :: XK(:,:)   !(3,NKP) IRR. K-POINTS IN RELATIVE COORDINATES
-  INTEGER(4)    ,POINTER :: IKP(:,:)  !(4,NTET) TETRAHEDRON CORNERS
-  INTEGER(4)    ,POINTER :: MULT(:)   !(NTET) MULTIPLICITY OF THE TETRAHEDRON
-  INTEGER(4)    ,POINTER :: IRRKP(:)  !(NMSHP) POINTER TO IRR. K-POINT
+  REAL(8)       ,POINTER :: XK(:,:)=>NULL()   !(3,NKP) IRR. K-POINTS IN RELATIVE COORDINATES
+  INTEGER(4)    ,POINTER :: IKP(:,:)=>NULL()  !(4,NTET) TETRAHEDRON CORNERS
+  INTEGER(4)    ,POINTER :: MULT(:)=>NULL()   !(NTET) MULTIPLICITY OF THE TETRAHEDRON
+  INTEGER(4)    ,POINTER :: IRRKP(:)=>NULL()  !(NMSHP) POINTER TO IRR. K-POINT
 END TYPE THIS_TYPE
 !
 ! THE EWGHT STRUCTURE KEEPS DATA ON THE RELEVANT PROTION OF THE ENERGY GRID.
@@ -721,6 +721,10 @@ END MODULE BRILLOUIN_MODULE
       LOGICAL(4)            :: TCHK
 !     **************************************************************************
                                    CALL TRACE$PUSH('BRILLOUIN$MSH') 
+      IF(ASSOCIATED(THIS%XK))    DEALLOCATE(THIS%XK)
+      IF(ASSOCIATED(THIS%IKP))   DEALLOCATE(THIS%IKP)
+      IF(ASSOCIATED(THIS%MULT))  DEALLOCATE(THIS%MULT)
+      IF(ASSOCIATED(THIS%IRRKP)) DEALLOCATE(THIS%IRRKP)
       THIS%RBAS=RBAS
       CALL GBASS(RBAS,GBAS,DUMMY)                                             
       NMSHP=(NKDIV(1)+1)*(NKDIV(2)+1)*(NKDIV(3)+1)
@@ -730,25 +734,47 @@ END MODULE BRILLOUIN_MODULE
 !     ==========================================================================
 !     == EXPAND GENERATORS TO COMPLETE FULL POINT GROUP                       ==
 !     ==========================================================================
-      NOP=NSYM
-      OP(:,:,1:NSYM)=IIO(:,:,:)
+      NOP=0
+      DO I=1,NSYM
+        TCHK=.FALSE.
+        DO J=1,NOP
+          IF(MAXVAL(ABS(OP(:,:,J)-IIO(:,:,I))).EQ.0) THEN
+            TCHK=.TRUE.
+            EXIT
+          END IF
+        ENDDO
+        IF(.NOT.TCHK) THEN
+          NOP=NOP+1
+          IF(NOP.GT.NOPX) THEN
+            CALL ERROR$MSG('TOO MANY POINT GROUP OPERATIONS')
+            CALL ERROR$I4VAL('NOP',NOP)
+            CALL ERROR$STOP('BRILLOUIN$MSHSYM')
+          END IF
+          OP(:,:,NOP)=IIO(:,:,I)
+        END IF
+      ENDDO
       IF(TINV) THEN
 !       == ADD TIME INVERSION UNLESS THERE IS ALREADY A SPATIAL INVERSION.
         TCHK=.FALSE.  ! SPATIAL INVERSION PRESENT?
-        DO I=1,NSYM
-          IF(IIO(1,1,I).NE.-1) CYCLE
-          IF(IIO(2,2,I).NE.-1) CYCLE
-          IF(IIO(3,3,I).NE.-1) CYCLE
-          IF(IIO(1,2,I).NE.0) CYCLE
-          IF(IIO(2,3,I).NE.0) CYCLE
-          IF(IIO(3,1,I).NE.0) CYCLE
-          IF(IIO(1,3,I).NE.0) CYCLE
-          IF(IIO(3,2,I).NE.0) CYCLE
-          IF(IIO(2,1,I).NE.0) CYCLE
+        DO I=1,NOP
+          IF(OP(1,1,I).NE.-1) CYCLE
+          IF(OP(2,2,I).NE.-1) CYCLE
+          IF(OP(3,3,I).NE.-1) CYCLE
+          IF(OP(1,2,I).NE.0) CYCLE
+          IF(OP(2,3,I).NE.0) CYCLE
+          IF(OP(3,1,I).NE.0) CYCLE
+          IF(OP(1,3,I).NE.0) CYCLE
+          IF(OP(3,2,I).NE.0) CYCLE
+          IF(OP(2,1,I).NE.0) CYCLE
           TCHK=.TRUE. ! SPATIAL INVERSION FOUND!
           EXIT
         ENDDO
         IF(.NOT.TCHK) THEN
+          IF(NOP.GE.NOPX) THEN
+            CALL ERROR$MSG('TOO MANY POINT GROUP OPERATIONS')
+            CALL ERROR$I4VAL('NOP',NOP+1)
+            CALL ERROR$STOP('BRILLOUIN$MSHSYM')
+          END IF
           NOP=NOP+1
           OP(:,1,NOP)=(/-1,0,0/)
           OP(:,2,NOP)=(/0,-1,0/)
@@ -887,6 +913,10 @@ END MODULE BRILLOUIN_MODULE
       INTEGER(4)            :: NSYM  !#(SYMMETRY OPERATIONS) 1 OR 2
 !     **************************************************************************
                                    CALL TRACE$PUSH('BRILLOUIN$MSHNOSYM')
+      IF(ASSOCIATED(THIS%XK))    DEALLOCATE(THIS%XK)
+      IF(ASSOCIATED(THIS%IKP))   DEALLOCATE(THIS%IKP)
+      IF(ASSOCIATED(THIS%MULT))  DEALLOCATE(THIS%MULT)
+      IF(ASSOCIATED(THIS%IRRKP)) DEALLOCATE(THIS%IRRKP)
       THIS%RBAS=RBAS
 !
       INV=0
@@ -1034,7 +1064,7 @@ END MODULE BRILLOUIN_MODULE
 !     == FIND UPPER LIMIT FOR THE LENGTH OF SUBLATTICE VECTORS                ==
 !     ==========================================================================
       DO I=1,3                                                       
-        BETR(I)=SQRT(GBAS(I,1)**2+GBAS(I,2)**2+GBAS(I,3)**2)             
+        BETR(I)=SQRT(GBAS(1,I)**2+GBAS(2,I)**2+GBAS(3,I)**2)             
       ENDDO
       SVAR=(REAL(NMSHP,KIND=8)/(BETR(1)*BETR(2)*BETR(3)))**(1.D0/3.D0)         
       DO I=1,3                                                       
@@ -1121,15 +1151,33 @@ END MODULE BRILLOUIN_MODULE
       INTEGER(4)            :: ISYM(NMSHP)  ! SYMMETRY FROM IRR. P. OR ZERO
       INTEGER(4)            :: I,J,JPRIME
       INTEGER(4)            :: I1,I2,I3,J1,J2,J3
-      INTEGER(4)            :: IX1,IX2,IX3,IND,IND1
-      LOGICAL(4)            :: TCHK
+      INTEGER(4)            :: IX1,IX2,IX3,IND,IND1,IA,IB,IOS(3,3,NSYM)
+      LOGICAL(4)            :: TCHK,TOPMESH(NSYM)
 !     **************************************************************************
                            CALL TRACE$PUSH('BRILLOUIN_REDUZ')
-      CALL BRILLOUIN_CHECKSHIFT(ISHIFT,NSYM,IO,TCHK)
-      IF(.NOT.TCHK) THEN
-        CALL ERROR$MSG('SHIFT INCOMPATIBLE WITH SYMMETRY')
-        CALL ERROR$STOP('BRILLOUIN_REDUZ')
-      END IF
+      IOS(:,:,:)=0
+      DO I=1,NSYM
+        TOPMESH(I)=(N(1).GT.0.AND.N(2).GT.0.AND.N(3).GT.0)
+        IF(TOPMESH(I)) THEN
+          DO IA=1,3
+            DO IB=1,3
+              IF(MOD(IO(IA,IB,I)*N(IA),N(IB)).NE.0) THEN
+                TOPMESH(I)=.FALSE.
+              ELSE
+                IOS(IA,IB,I)=(IO(IA,IB,I)*N(IA))/N(IB)
+              END IF
+            ENDDO
+          ENDDO
+        END IF
+      ENDDO
+      DO I=1,NSYM
+        IF(.NOT.TOPMESH(I)) CYCLE
+        CALL BRILLOUIN_CHECKSHIFT(ISHIFT,1,IOS(:,:,I:I),TCHK)
+        IF(.NOT.TCHK) THEN
+          CALL ERROR$MSG('SHIFT INCOMPATIBLE WITH SYMMETRY')
+          CALL ERROR$STOP('BRILLOUIN_REDUZ')
+        END IF
+      ENDDO
 !
 !     ==========================================================================
 !     ==  REDUCTION OF REDUCIBLE K-POINTS                                     ==
@@ -1161,10 +1209,11 @@ END MODULE BRILLOUIN_MODULE
 !
 !       == CONSTRUCT THE STAR OF EQUIVALENT K-POINTS ===========================
         DO I=1,NSYM                                                    
-!         == APPLY SYMMETRY ====================================================
-          J1=IO(1,1,I)*I1+IO(1,2,I)*I2+IO(1,3,I)*I3             
-          J2=IO(2,1,I)*I1+IO(2,2,I)*I2+IO(2,3,I)*I3             
-          J3=IO(3,1,I)*I1+IO(3,2,I)*I2+IO(3,3,I)*I3             
+          IF(.NOT.TOPMESH(I)) CYCLE
+!         == APPLY SYMMETRY (SCALED BY N_ALPHA / N_BETA FOR ANISOTROPIC MESH) ==
+          J1=IOS(1,1,I)*I1+IOS(1,2,I)*I2+IOS(1,3,I)*I3             
+          J2=IOS(2,1,I)*I1+IOS(2,2,I)*I2+IOS(2,3,I)*I3             
+          J3=IOS(3,1,I)*I1+IOS(3,2,I)*I2+IOS(3,3,I)*I3             
 !         == CHECK IF THE POINT FALLS ONTO THE ORIGINAL SHIFTED GRID ===========
           IX1=MODULO(J1-ISHIFT(1),2)                                           
           IX2=MODULO(J2-ISHIFT(2),2)                                           
@@ -1425,9 +1474,9 @@ END MODULE BRILLOUIN_MODULE
           DO K=0,1                                                       
             ISVAR=4*I+2*J+K+1                                                 
             DO L=1,3                                                       
-              P(ISVAR,L)=GBAS(1,L)*REAL(I,KIND=8)/REAL(N(1),KIND=8) &
-     &                  +GBAS(2,L)*REAL(J,KIND=8)/REAL(N(2),KIND=8) &
-     &                  +GBAS(3,L)*REAL(K,KIND=8)/REAL(N(3),KIND=8)
+              P(ISVAR,L)=GBAS(L,1)*REAL(I,KIND=8)/REAL(N(1),KIND=8) &
+     &                  +GBAS(L,2)*REAL(J,KIND=8)/REAL(N(2),KIND=8) &
+     &                  +GBAS(L,3)*REAL(K,KIND=8)/REAL(N(3),KIND=8)
             ENDDO
           ENDDO
         ENDDO
