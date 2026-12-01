@@ -597,4 +597,12 @@ Inside `si64_nsys_c6`, **87.8%** (`23.56 s`) of all GPU kernel time is cuBLAS FP
   - **Suite 1 (Default Hybrid, `OMP_NUM_THREADS=8`):** `pbe_atom`, `si8_gamma`, `si_pbe`, `si_tscan`, `si_soc`, `symmetry_si`, `si_relax`, `h2o_dipole` **`8/8 PASS`**.
   - **`si_forces` (CPU vs GPU A/B):** `VESPAW_USE_GPU=0`, default hybrid, and `VESPAW_GPU_FORCE=1` all agree to `1e-11 Ha` (`-216.77734448 eV`, `force:SI2:x = -0.01383385416`, passing finite-difference force & stress checks).
 
+### 7.4 Smart Device-Class & Startup Auto-Tuner (`VESPAW_GPU_AUTOTUNE`)
+
+At `vespaw_gpu_init`, VESPAW classifies the active CUDA device via `cudaDevAttrIntegrated` and `cudaDevAttrSingleToDoublePrecisionPerfRatio` into three architecture profiles (`datacenter_fp64` e.g. A100/H100/B200 with larger HBM caches & `min_eig=192`, `integrated` e.g. DGX Spark GB10 with `min_eig=384`, and `discrete_lowfp64` e.g. RTX/L40S with `min_eig=512`), then calibrates CPU-vs-GPU `DSYEVD` and `ZGEMM` crossovers via a cached startup micro-benchmark (~50 ms on first run per `<GPU>|sm=<SMs>|mem=<MB>|omp=<threads>` key stored in `$HOME/.vespaw/gpu_autotune_v1.cache`):
+- `VESPAW_GPU_AUTOTUNE=1` (default): load cached thresholds or run first-time micro-benchmark and save.
+- `VESPAW_GPU_AUTOTUNE=0`: use static device-class heuristics only.
+- `VESPAW_GPU_AUTOTUNE=2`: force fresh calibration and print tuned `min_eig` / `min_gemm`.
+- Explicit `VESPAW_GPU_MIN_*` and `VESPAW_GPU_FORCE=1` always take precedence.
+
 

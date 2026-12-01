@@ -6,12 +6,24 @@
 #include <cstring>
 #include <cctype>
 #include <cstdint>
+#include <chrono>
+#include <sys/stat.h>
 
 #include <cuda_runtime.h>
 #include <cufft.h>
 #include <cublas_v2.h>
 #include <cusolverDn.h>
 #include <cuComplex.h>
+
+extern "C" {
+void dsyevd_(const char *jobz, const char *uplo, const int *n, double *a,
+             const int *lda, double *w, double *work, const int *lwork,
+             int *iwork, const int *liwork, int *info);
+void zgemm_(const char *transa, const char *transb, const int *m, const int *n,
+            const int *k, const void *alpha, const void *a, const int *lda,
+            const void *b, const int *ldb, const void *beta, void *c,
+            const int *ldc);
+}
 
 /* ========================================================================= */
 /* Error-handling helpers                                                    */
@@ -167,6 +179,9 @@ static int              g_mpirank = 0;
 static int              g_is_integrated = 0;
 static int              g_sm_count = 48;
 static int              g_max_threads_per_sm = 1536;
+static int              g_fp32_fp64_ratio = 2;
+static const char      *g_device_class = "integrated";
+static const char      *g_autotune_source = "profile";
 static int              g_gpu_force = 0;
 static int              g_gpu_stats = 0;
 static size_t           g_vram_free_init = 0;
@@ -1741,6 +1756,240 @@ static void gpu_fft_3d_device_core(int dir_sign, int nr1, int nr2, int nr3,
 
 extern "C" {
 
+static void sanitize_key_token(const char *src, char *dst, size_t cap) {
+  if (!dst || cap == 0) return;
+  size_t j = 0;
+  for (size_t i = 0; src && src[i] && j + 1 < cap; ++i) {
+    unsigned char ch = (unsigned char)src[i];
+    if (isalnum(ch) || ch == '-' || ch == '.' || ch == '_') {
+      dst[j++] = (char)ch;
+    } else if (j == 0 || dst[j - 1] != '_') {
+      dst[j++] = '_';
+    }
+  }
+  while (j > 0 && dst[j - 1] == '_') --j;
+  dst[j] = '\0';
+  if (j == 0) snprintf(dst, cap, "unknown");
+}
+
+static size_t clamp_size(size_t v, size_t lo, size_t hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+static void vespaw_gpu_autotune_calibrate(const char *dev_name, size_t total_mem_bytes,
+                                          int mode, int *min_eig_io,
+                                          size_t *min_gemm_io) {
+  const char *env_omp = getenv("OMP_NUM_THREADS");
+  int omp_thr = (env_omp && env_omp[0]) ? atoi(env_omp) : 0;
+  char clean_name[128];
+  sanitize_key_token(dev_name, clean_name, sizeof(clean_name));
+  unsigned long long mem_mb = (unsigned long long)(total_mem_bytes >> 20);
+  char cache_key[256];
+  snprintf(cache_key, sizeof(cache_key), "%s|sm=%d|mem=%llu|omp=%d",
+           clean_name, g_sm_count, mem_mb, omp_thr);
+
+  const char *home = getenv("HOME");
+  char dir_path[512];
+  char file_path[600];
+  int have_home = (home && home[0]);
+  if (have_home) {
+    snprintf(dir_path, sizeof(dir_path), "%s/.vespaw", home);
+    snprintf(file_path, sizeof(file_path), "%s/.vespaw/gpu_autotune_v1.cache", home);
+  }
+
+  /* 1. Try reading cached calibration unless forced recalibration (mode == 2) */
+  if (mode == 1 && have_home) {
+    FILE *fp = fopen(file_path, "r");
+    if (fp) {
+      char line[512];
+      while (fgets(line, sizeof(line), fp)) {
+        char kbuf[256];
+        int teig = 0;
+        unsigned long long tgemm = 0;
+        if (sscanf(line, "%255s %d %llu", kbuf, &teig, &tgemm) == 3 &&
+            strcmp(kbuf, cache_key) == 0 && teig >= 32 && tgemm >= 65536ULL) {
+          *min_eig_io = teig;
+          *min_gemm_io = (size_t)tgemm;
+          g_autotune_source = "cache";
+          fclose(fp);
+          return;
+        }
+      }
+      fclose(fp);
+    }
+  }
+
+  /* 2. Live ~50 ms CPU-vs-GPU micro-benchmark for DSYEVD & ZGEMM crossovers */
+  using clk = std::chrono::steady_clock;
+
+  /* 2a. Symmetric eigensolver crossover */
+  const int eig_sizes[4] = {128, 256, 384, 512};
+  const int nmax = 512;
+  size_t nn = (size_t)nmax * (size_t)nmax;
+  double *h_a0 = (double *)malloc(nn * sizeof(double));
+  double *h_a1 = (double *)malloc(nn * sizeof(double));
+  double *h_w = (double *)malloc((size_t)nmax * sizeof(double));
+  void *d_a = nullptr, *d_w = nullptr, *d_devwork = nullptr;
+  int *d_info = nullptr;
+  int picked_eig = 640;
+
+  if (h_a0 && h_a1 && h_w &&
+      cudaMalloc(&d_a, nn * sizeof(double)) == cudaSuccess &&
+      cudaMalloc(&d_w, (size_t)nmax * sizeof(double)) == cudaSuccess &&
+      cudaMalloc(&d_info, sizeof(int)) == cudaSuccess) {
+    for (int j = 0; j < nmax; ++j) {
+      for (int i = 0; i < nmax; ++i) {
+        h_a0[(size_t)j * nmax + i] =
+            (i == j) ? (10.0 + 0.01 * i) : (0.001 / (1 + abs(i - j)));
+      }
+    }
+    int lwork_cpu = -1, liwork_cpu = -1, info_cpu = 0;
+    double wq = 0.0;
+    int iwq = 0;
+    dsyevd_("V", "U", &nmax, h_a1, &nmax, h_w, &wq, &lwork_cpu, &iwq, &liwork_cpu, &info_cpu);
+    lwork_cpu = (wq > 1.0) ? (int)wq : (1 + 6 * nmax + 2 * nmax * nmax);
+    liwork_cpu = (iwq > 1) ? iwq : (3 + 5 * nmax);
+    double *cpu_work = (double *)malloc((size_t)lwork_cpu * sizeof(double));
+    int *cpu_iwork = (int *)malloc((size_t)liwork_cpu * sizeof(int));
+
+    int lwork_gpu = 0;
+    cusolverDnDsyevd_bufferSize(g_cusolver, CUSOLVER_EIG_MODE_VECTOR,
+                                CUBLAS_FILL_MODE_UPPER, nmax,
+                                (const double *)d_a, nmax, (const double *)d_w,
+                                &lwork_gpu);
+    if (lwork_gpu < 1) lwork_gpu = 1;
+    if (cpu_work && cpu_iwork &&
+        cudaMalloc(&d_devwork, (size_t)lwork_gpu * sizeof(double)) == cudaSuccess) {
+      for (int idx = 0; idx < 4; ++idx) {
+        int n = eig_sizes[idx];
+        size_t mat_bytes = (size_t)n * (size_t)n * sizeof(double);
+        size_t vec_bytes = (size_t)n * sizeof(double);
+        double t_cpu = 0.0, t_gpu = 0.0;
+        for (int rep = 0; rep < 3; ++rep) {
+          for (int j = 0; j < n; ++j) {
+            memcpy(h_a1 + (size_t)j * n, h_a0 + (size_t)j * nmax, vec_bytes);
+          }
+          auto c0 = clk::now();
+          dsyevd_("V", "U", &n, h_a1, &n, h_w, cpu_work, &lwork_cpu, cpu_iwork,
+                  &liwork_cpu, &info_cpu);
+          auto c1 = clk::now();
+          if (rep > 0) t_cpu += std::chrono::duration<double>(c1 - c0).count();
+
+          cudaMemcpyAsync(d_a, h_a0, mat_bytes, cudaMemcpyHostToDevice, g_stream);
+          cudaStreamSynchronize(g_stream);
+          auto g0 = clk::now();
+          cusolverDnDsyevd(g_cusolver, CUSOLVER_EIG_MODE_VECTOR,
+                           CUBLAS_FILL_MODE_UPPER, n, (double *)d_a, n,
+                           (double *)d_w, (double *)d_devwork, lwork_gpu, d_info);
+          cudaMemcpyAsync(h_a1, d_a, mat_bytes, cudaMemcpyDeviceToHost, g_stream);
+          cudaMemcpyAsync(h_w, d_w, vec_bytes, cudaMemcpyDeviceToHost, g_stream);
+          cudaStreamSynchronize(g_stream);
+          auto g1 = clk::now();
+          if (rep > 0) t_gpu += std::chrono::duration<double>(g1 - g0).count();
+        }
+        if (t_gpu < 0.90 * t_cpu) {
+          picked_eig = n;
+          break;
+        }
+      }
+    }
+    free(cpu_work);
+    free(cpu_iwork);
+  }
+  if (d_devwork) cudaFree(d_devwork);
+  if (d_info) cudaFree(d_info);
+  if (d_w) cudaFree(d_w);
+  if (d_a) cudaFree(d_a);
+  free(h_w);
+  free(h_a1);
+  free(h_a0);
+
+  /* 2b. ZGEMM crossover (resident A(2048x128), H2D B(128xnb), D2H C(2048xnb)) */
+  const int gm = 2048, gk = 128, nb_max = 64;
+  const int nb_list[4] = {8, 16, 32, 64};
+  size_t tuned_gemm = 4194304ULL;
+  cuDoubleComplex *h_ga = (cuDoubleComplex *)malloc((size_t)gm * gk * sizeof(cuDoubleComplex));
+  cuDoubleComplex *h_gb = (cuDoubleComplex *)malloc((size_t)gk * nb_max * sizeof(cuDoubleComplex));
+  cuDoubleComplex *h_gc = (cuDoubleComplex *)malloc((size_t)gm * nb_max * sizeof(cuDoubleComplex));
+  void *d_ga = nullptr, *d_gb = nullptr, *d_gc = nullptr;
+  if (h_ga && h_gb && h_gc &&
+      cudaMalloc(&d_ga, (size_t)gm * gk * sizeof(cuDoubleComplex)) == cudaSuccess &&
+      cudaMalloc(&d_gb, (size_t)gk * nb_max * sizeof(cuDoubleComplex)) == cudaSuccess &&
+      cudaMalloc(&d_gc, (size_t)gm * nb_max * sizeof(cuDoubleComplex)) == cudaSuccess) {
+    for (int i = 0; i < gm * gk; ++i) h_ga[i] = make_cuDoubleComplex(0.01, -0.005);
+    for (int i = 0; i < gk * nb_max; ++i) h_gb[i] = make_cuDoubleComplex(0.02, 0.01);
+    cudaMemcpyAsync(d_ga, h_ga, (size_t)gm * gk * sizeof(cuDoubleComplex),
+                    cudaMemcpyHostToDevice, g_stream);
+    cudaStreamSynchronize(g_stream);
+    cuDoubleComplex alpha = make_cuDoubleComplex(1.0, 0.0);
+    cuDoubleComplex beta = make_cuDoubleComplex(0.0, 0.0);
+    for (int idx = 0; idx < 4; ++idx) {
+      int nb = nb_list[idx];
+      size_t b_bytes = (size_t)gk * nb * sizeof(cuDoubleComplex);
+      size_t c_bytes = (size_t)gm * nb * sizeof(cuDoubleComplex);
+      double t_cpu = 0.0, t_gpu = 0.0;
+      for (int rep = 0; rep < 3; ++rep) {
+        auto c0 = clk::now();
+        zgemm_("N", "N", &gm, &nb, &gk, &alpha, h_ga, &gm, h_gb, &gk, &beta, h_gc, &gm);
+        auto c1 = clk::now();
+        if (rep > 0) t_cpu += std::chrono::duration<double>(c1 - c0).count();
+
+        auto g0 = clk::now();
+        cudaMemcpyAsync(d_gb, h_gb, b_bytes, cudaMemcpyHostToDevice, g_stream);
+        cublasZgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, gm, nb, gk,
+                    &alpha, (const cuDoubleComplex *)d_ga, gm,
+                    (const cuDoubleComplex *)d_gb, gk,
+                    &beta, (cuDoubleComplex *)d_gc, gm);
+        cudaMemcpyAsync(h_gc, d_gc, c_bytes, cudaMemcpyDeviceToHost, g_stream);
+        cudaStreamSynchronize(g_stream);
+        auto g1 = clk::now();
+        if (rep > 0) t_gpu += std::chrono::duration<double>(g1 - g0).count();
+      }
+      if (t_gpu < 0.95 * t_cpu) {
+        tuned_gemm = clamp_size((size_t)gm * (size_t)gk * (size_t)nb, 262144ULL, 4194304ULL);
+        break;
+      }
+    }
+  }
+  if (d_gc) cudaFree(d_gc);
+  if (d_gb) cudaFree(d_gb);
+  if (d_ga) cudaFree(d_ga);
+  free(h_gc);
+  free(h_gb);
+  free(h_ga);
+
+  *min_eig_io = picked_eig;
+  *min_gemm_io = tuned_gemm;
+  g_autotune_source = "calibrated";
+
+  /* 3. Save calibration entry cleanly (rank 0 only, preserving other keys) */
+  if (g_mpirank == 0 && have_home) {
+    mkdir(dir_path, 0755);
+    FILE *old_fp = fopen(file_path, "r");
+    char kept[32][512];
+    int nkept = 0;
+    if (old_fp) {
+      char line[512];
+      while (nkept < 31 && fgets(line, sizeof(line), old_fp)) {
+        char kbuf[256];
+        if (sscanf(line, "%255s", kbuf) == 1 && strcmp(kbuf, cache_key) != 0) {
+          snprintf(kept[nkept++], sizeof(kept[0]), "%s", line);
+        }
+      }
+      fclose(old_fp);
+    }
+    FILE *out_fp = fopen(file_path, "w");
+    if (out_fp) {
+      for (int i = 0; i < nkept; ++i) fputs(kept[i], out_fp);
+      fprintf(out_fp, "%s %d %llu\n", cache_key, picked_eig,
+              (unsigned long long)tuned_gemm);
+      fclose(out_fp);
+    }
+  }
+}
+
 void vespaw_gpu_init(int mpirank, int mpisize, int *enabled_out, int *dev_id_out) {
   (void)mpisize;
   if (g_initialized) {
@@ -1812,6 +2061,14 @@ void vespaw_gpu_init(int mpirank, int mpisize, int *enabled_out, int *dev_id_out
   } else {
     g_max_threads_per_sm = 1536;
   }
+  int fp_ratio = 2;
+  if (cudaDeviceGetAttribute(&fp_ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, dev) ==
+          cudaSuccess &&
+      fp_ratio > 0) {
+    g_fp32_fp64_ratio = fp_ratio;
+  } else {
+    g_fp32_fp64_ratio = 2;
+  }
   g_gpu_force = parse_env_flag("VESPAW_GPU_FORCE");
   g_gpu_stats = parse_env_flag("VESPAW_GPU_STATS");
 
@@ -1820,25 +2077,74 @@ void vespaw_gpu_init(int mpirank, int mpisize, int *enabled_out, int *dev_id_out
     g_vram_free_init = free_mem;
   } else {
     g_vram_free_init = (4ULL << 30);
+    total_mem = g_vram_free_init;
   }
-  size_t def_fft_budget = g_vram_free_init / 8;
-  if (def_fft_budget > (2048ULL << 20)) def_fft_budget = (2048ULL << 20);
-  if (def_fft_budget < (64ULL << 20)) def_fft_budget = (64ULL << 20);
-  size_t def_pro_budget = g_vram_free_init / 4;
-  if (def_pro_budget > (4096ULL << 20)) def_pro_budget = (4096ULL << 20);
-  if (def_pro_budget < (64ULL << 20)) def_pro_budget = (64ULL << 20);
+  cudaDeviceProp init_prop;
+  memset(&init_prop, 0, sizeof(init_prop));
+  const char *dev_name_str = "unknown";
+  if (cudaGetDeviceProperties(&init_prop, dev) == cudaSuccess) {
+    dev_name_str = init_prop.name;
+    if (total_mem < init_prop.totalGlobalMem) total_mem = init_prop.totalGlobalMem;
+  }
+
+  size_t def_fft_budget = 0, def_pro_budget = 0;
+  size_t def_fft = 0, def_vpsi = 0, def_gemm = 0, def_vec = 0, def_pro = 0, def_eig = 0;
+  if (g_is_integrated) {
+    g_device_class = "integrated";
+    def_fft_budget = clamp_size(g_vram_free_init / 8, 64ULL << 20, 2048ULL << 20);
+    def_pro_budget = clamp_size(g_vram_free_init / 4, 64ULL << 20, 4096ULL << 20);
+    def_fft = 262144ULL;
+    def_vpsi = 200000ULL;
+    def_gemm = 524288ULL;
+    def_vec = 131072ULL;
+    def_pro = 32768ULL;
+    def_eig = 384ULL;
+  } else if (g_fp32_fp64_ratio <= 4) {
+    g_device_class = "datacenter_fp64";
+    def_fft_budget = clamp_size(g_vram_free_init / 6, 128ULL << 20, 4096ULL << 20);
+    def_pro_budget = clamp_size(g_vram_free_init / 3, 128ULL << 20, 16384ULL << 20);
+    def_fft = 262144ULL;
+    def_vpsi = 200000ULL;
+    def_gemm = 524288ULL;
+    def_vec = 131072ULL;
+    def_pro = 32768ULL;
+    def_eig = 192ULL;
+  } else {
+    g_device_class = "discrete_lowfp64";
+    def_fft_budget = clamp_size(g_vram_free_init / 8, 64ULL << 20, 2048ULL << 20);
+    def_pro_budget = clamp_size(g_vram_free_init / 4, 64ULL << 20, 4096ULL << 20);
+    def_fft = 524288ULL;
+    def_vpsi = 400000ULL;
+    def_gemm = 1048576ULL;
+    def_vec = 262144ULL;
+    def_pro = 65536ULL;
+    def_eig = 512ULL;
+  }
+
+  g_autotune_source = "profile";
+  int autotune_mode = (int)parse_env_size("VESPAW_GPU_AUTOTUNE", 1ULL);
+  if (!g_gpu_force && (autotune_mode == 1 || autotune_mode == 2)) {
+    int tuned_eig = (int)def_eig;
+    size_t tuned_gemm = def_gemm;
+    vespaw_gpu_autotune_calibrate(dev_name_str, total_mem, autotune_mode,
+                                  &tuned_eig, &tuned_gemm);
+    def_eig = (size_t)tuned_eig;
+    def_gemm = tuned_gemm;
+  }
+  if (g_gpu_force) {
+    def_fft = 0ULL;
+    def_vpsi = 0ULL;
+    def_gemm = 0ULL;
+    def_vec = 0ULL;
+    def_pro = 0ULL;
+    def_eig = 2ULL;
+    g_autotune_source = "force";
+  }
 
   size_t fft_mb = parse_env_size("VESPAW_GPU_FFT_MEM_MB", def_fft_budget >> 20);
   size_t pro_mb = parse_env_size("VESPAW_GPU_PROCACHE_MB", def_pro_budget >> 20);
   g_fft_work_budget_bytes = (fft_mb > 0) ? (fft_mb << 20) : (32ULL << 20);
   g_procache_budget_bytes = (pro_mb > 0) ? (pro_mb << 20) : (32ULL << 20);
-
-  size_t def_fft = g_gpu_force ? 0ULL : (g_is_integrated ? 262144ULL : 524288ULL);
-  size_t def_vpsi = g_gpu_force ? 0ULL : (g_is_integrated ? 200000ULL : 400000ULL);
-  size_t def_gemm = g_gpu_force ? 0ULL : (g_is_integrated ? 524288ULL : 1048576ULL);
-  size_t def_vec = g_gpu_force ? 0ULL : (g_is_integrated ? 131072ULL : 262144ULL);
-  size_t def_pro = g_gpu_force ? 0ULL : (g_is_integrated ? 32768ULL : 65536ULL);
-  size_t def_eig = g_gpu_force ? 2ULL : 384ULL;
 
   g_min_fft_elems = parse_env_size("VESPAW_GPU_MIN_FFT", def_fft);
   g_min_vpsi_elems = parse_env_size("VESPAW_GPU_MIN_VPSI", def_vpsi);
@@ -1846,6 +2152,14 @@ void vespaw_gpu_init(int mpirank, int mpisize, int *enabled_out, int *dev_id_out
   g_min_vec_elems = parse_env_size("VESPAW_GPU_MIN_VEC", def_vec);
   g_min_procache_elems = parse_env_size("VESPAW_GPU_MIN_PROCACHE", def_pro);
   g_min_eig_n = (int)parse_env_size("VESPAW_GPU_MIN_EIG", def_eig);
+
+  if (autotune_mode == 2 && mpirank == 0) {
+    fprintf(stderr,
+            "VESPAW GPU autotune (%s): class=%s fp32_64=%d min_eig=%d min_gemm=%zu\n",
+            g_autotune_source, g_device_class, g_fp32_fp64_ratio,
+            g_min_eig_n, g_min_gemm_ops);
+    fflush(stderr);
+  }
 
   g_dev_id = dev;
   g_gpu_enabled = 1;
@@ -1862,10 +2176,12 @@ void vespaw_gpu_shutdown(void) {
       int max_fft_batch = (8 * g_sm_count > 256) ? (8 * g_sm_count) : 256;
       if (cudaGetDeviceProperties(&prop, g_dev_id) == cudaSuccess) {
         fprintf(stderr,
-                "VESPAW GPU device: %s (SMs=%d max_threads_per_sm=%d integrated=%d "
+                "VESPAW GPU device: %s (class=%s SMs=%d max_threads_per_sm=%d "
+                "integrated=%d fp32_64=%d autotune=%s min_eig=%d min_gemm=%zu "
                 "max_fft_batch=%d fft_budget=%.0fMB pro_budget=%.0fMB)\n",
-                prop.name, g_sm_count, g_max_threads_per_sm, g_is_integrated,
-                max_fft_batch,
+                prop.name, g_device_class, g_sm_count, g_max_threads_per_sm,
+                g_is_integrated, g_fp32_fp64_ratio, g_autotune_source,
+                g_min_eig_n, g_min_gemm_ops, max_fft_batch,
                 (double)g_fft_work_budget_bytes / (1024.0 * 1024.0),
                 (double)g_procache_budget_bytes / (1024.0 * 1024.0));
       }
