@@ -119,6 +119,7 @@ void vespaw_gpu_dav_begin(int ngl, int ngl_full, int ndim, int nb, int npro,
                           const int *igtostripe, const int *istripetoyz,
                           const int *minusg, const double *g2, const double *bucket,
                           const double *v, const void *h_psi, int *active_out);
+void vespaw_gpu_dav_set_tau(int ngl, int nrl, const double *h_gvec, const double *h_vtau);
 void vespaw_gpu_dav_residual_norm(int nact, int npro, const double *h_eps,
                                   const void *h_oproj_negeps, double *h_rnorm2);
 void vespaw_gpu_dav_precond_compact(int nact_old, int nsurv, const int *h_surv_src,

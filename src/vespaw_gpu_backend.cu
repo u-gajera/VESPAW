@@ -258,6 +258,9 @@ struct DavWorkspace {
   const double *d_g2;
   const double *d_bkt;
   const double *d_pot;
+  int has_vtau;
+  const double *d_vtau;
+  const double *d_gvec_soa;
   void *buf[5]; /* 0=PB, 1=HB, 2=D, 3=HD, 4=W */
   size_t buf_cap;
 };
@@ -1269,6 +1272,30 @@ __global__ void kernel_gather_div3_htaupsi(int ngl, int nrl, int nblk,
   }
   htaupsi[(size_t)ig + (size_t)k * (size_t)ngl] =
       make_cuDoubleComplex(neg_half_scale * acc_re, neg_half_scale * acc_im);
+}
+
+__global__ void kernel_gather_div3_htaupsi_add(int ngl, int nrl, int nblk,
+                                               double neg_half_scale,
+                                               const int *idx3d_map,
+                                               const double *gvec_soa,
+                                               const cuDoubleComplex *grid3d,
+                                               cuDoubleComplex *hpsi) {
+  int ig = blockIdx.x * blockDim.x + threadIdx.x;
+  int k = blockIdx.y;
+  if (ig >= ngl || k >= nblk) return;
+  int idx3d = idx3d_map[ig];
+  double acc_re = 0.0;
+  double acc_im = 0.0;
+  for (int idir = 0; idir < 3; ++idir) {
+    double gd = gvec_soa[(size_t)idir * (size_t)ngl + (size_t)ig];
+    cuDoubleComplex z = grid3d[(size_t)idx3d + (size_t)(3 * k + idir) * (size_t)nrl];
+    acc_re -= gd * cuCimag(z);
+    acc_im += gd * cuCreal(z);
+  }
+  size_t off = (size_t)ig + (size_t)k * (size_t)ngl;
+  hpsi[off] = make_cuDoubleComplex(
+      cuCreal(hpsi[off]) + neg_half_scale * acc_re,
+      cuCimag(hpsi[off]) + neg_half_scale * acc_im);
 }
 
 __global__ void kernel_accum_taustress(int nrl, int nblk, int ib0,
@@ -3656,12 +3683,26 @@ void vespaw_gpu_dav_begin(int ngl, int ngl_full, int ndim, int nb, int npro,
   g_dav.tbucket = tbucket;
   g_dav.ngamma = ngamma;
   g_dav.gweight1 = gweight1;
+  g_dav.has_vtau = 0;
+  g_dav.d_vtau = nullptr;
+  g_dav.d_gvec_soa = nullptr;
   g_dav.active = 1;
   ++g_dav_sweeps;
 
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_dav.buf[0], h_psi, colset_bytes,
                                     cudaMemcpyHostToDevice, g_stream));
   if (active_out) *active_out = 1;
+}
+
+void vespaw_gpu_dav_set_tau(int ngl, int nrl, const double *h_gvec, const double *h_vtau) {
+  if (!g_dav.active || ngl != g_dav.ngl || nrl != g_dav.nrl ||
+      g_dav.ndim != 1 || g_dav.tsuper || !h_gvec || !h_vtau) {
+    g_dav.has_vtau = 0;
+    return;
+  }
+  g_dav.d_gvec_soa = gset_ensure_gvec_soa(g_dav.ge, ngl, h_gvec);
+  g_dav.d_vtau = pot_cache_get(g_vtau_cache, h_vtau, (size_t)nrl);
+  g_dav.has_vtau = 1;
 }
 
 void vespaw_gpu_dav_residual_norm(int nact, int npro, const double *h_eps,
@@ -3916,6 +3957,41 @@ void vespaw_gpu_dav_hpsi(int in_slot, int out_slot, int nact, int npro,
       kernel_gather_idx3d_vpsi_kin<<<grid_g, threads, 0, g_stream>>>(
           ngl, nrl, nblk_fft, tbucket, scale, g_dav.d_idx3d, g_dav.d_g2, g_dav.d_bkt,
           (const cuDoubleComplex *)d_grid3d, d_psi_blk, d_hpsi_blk);
+    }
+  }
+
+  /* 1b. Optional orbital-tau meta-GGA contribution: -0.5 div(Vtau grad(psi)) */
+  if (g_dav.has_vtau && !tsuper && ndim == 1 && g_dav.d_vtau && g_dav.d_gvec_soa) {
+    int tau_blk = compute_fft_batch_bands(nrl, 3, nact);
+    void *d_grid3d_tau = arena_get(
+        SLOT_Y, (size_t)nrl * (size_t)(3 * tau_blk) * sizeof(cuDoubleComplex));
+    double neg_half_scale = -0.5 / (double)nrl;
+    for (int ib0 = 0; ib0 < nact; ib0 += tau_blk) {
+      int nblk = nact - ib0;
+      if (nblk > tau_blk) nblk = tau_blk;
+      int nblk_fft = 3 * nblk;
+      const cuDoubleComplex *d_psi_blk = d_in_all + (size_t)ib0 * (size_t)ngl;
+      cuDoubleComplex *d_hpsi_blk = d_out_all + (size_t)ib0 * (size_t)ngl;
+      dim3 grid_g3((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
+      dim3 grid_g((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk);
+      dim3 grid_r3((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)nblk_fft);
+      cufftHandle plan_tau = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
+
+      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d_tau, 0,
+                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
+                                        g_stream));
+      kernel_scatter_grad3_idx3d<<<grid_g3, threads, 0, g_stream>>>(
+          ngl, nrl, nblk, g_dav.d_idx3d, g_dav.d_gvec_soa,
+          d_psi_blk, (cuDoubleComplex *)d_grid3d_tau);
+      VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan_tau, (cufftDoubleComplex *)d_grid3d_tau,
+                                      (cufftDoubleComplex *)d_grid3d_tau, CUFFT_INVERSE));
+      kernel_vpsi_mul_ndim1<<<grid_r3, threads, 0, g_stream>>>(
+          nrl, nblk_fft, g_dav.d_vtau, (cuDoubleComplex *)d_grid3d_tau);
+      VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan_tau, (cufftDoubleComplex *)d_grid3d_tau,
+                                      (cufftDoubleComplex *)d_grid3d_tau, CUFFT_FORWARD));
+      kernel_gather_div3_htaupsi_add<<<grid_g, threads, 0, g_stream>>>(
+          ngl, nrl, nblk, neg_half_scale, g_dav.d_idx3d, g_dav.d_gvec_soa,
+          (const cuDoubleComplex *)d_grid3d_tau, d_hpsi_blk);
     }
   }
 

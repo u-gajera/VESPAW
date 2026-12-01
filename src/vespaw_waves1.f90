@@ -4732,7 +4732,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       INTEGER(4)             :: LMNX
       INTEGER(4)             :: LMRX
       INTEGER(4)             :: NTASKS,THISTASK
-      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC
+      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC,LXCH_MAX,LMXCOM_MAX
       REAL(8)                :: SVAR_CG
       COMPLEX(8),ALLOCATABLE :: DENMAT1(:,:)
 !     ******************************************************************
@@ -5035,7 +5035,7 @@ RETURN
       REAL(8)                :: MAXDENMAT1,SVARMAX2
       INTEGER(4)             :: IATMAXDENMAT1
       LOGICAL(4)             :: TTSCANDELOC
-      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC
+      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC,LXCH_MAX,LMXCOM_MAX
       REAL(8)                :: SVAR_CG
 !     ******************************************************************
       IF(.NOT.TSPHEREDIAGCHECKED) THEN
@@ -5108,8 +5108,12 @@ RETURN
         END IF
         DEALLOCATE(DH1,DOV1,DENMAT1,EDENMAT1)
       END IF
-      IF(.NOT.TTSCANDELOC.AND..NOT.TSPHEREDIAG.AND.(THISTASK+NTASKS.LE.NAT)) THEN
-        CALL AUGMENTATION_XC_NSPH_PREINIT(MAXVAL(LMRX_OF_SP))
+      IF((.NOT.TTSCANDELOC.OR.(NAT/MAX(NTASKS,1)).GE.4).AND..NOT.TSPHEREDIAG &
+     &   .AND.(THISTASK+NTASKS.LE.NAT)) THEN
+        LXCH_MAX=MAXVAL(MAP%LOX(:,:))
+        LMXCOM_MAX=MAX(MAXVAL(LMRX_OF_SP),(2*LXCH_MAX+1)**2)
+        CALL AUGMENTATION_XC_NSPH_PREINIT(LMXCOM_MAX)
+        IF(TTSCANDELOC) CALL SCANTAU_BUILDTABLES(LXCH_MAX,2*LXCH_MAX)
 !$omp parallel do schedule(dynamic) default(shared) &
 !$omp private(IAT,ISP,LMNX,LMRX,DENMAT1,EDENMAT1,DH1,DOV1,POTB1) &
 !$omp reduction(+:POTB)

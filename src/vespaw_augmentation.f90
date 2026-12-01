@@ -279,7 +279,6 @@ END MODULE AUGMENTATION_MODULE
 !     ..................................................................
       SUBROUTINE AUGMENTATION$SPHERE(ISP,IAT,LMNX,NDIMD,DENMAT,EDENMAT &
      &                              ,LMRX,VQLM,RHOB,POTB,DATH,DO)
-      USE AUGMENTATION_MODULE, ONLY: XCVTAU
 !     ******************************************************************
 !     **                                                              **
 !     **                                                              **
@@ -359,7 +358,8 @@ END MODULE AUGMENTATION_MODULE
       REAL(8)   ,ALLOCATABLE  :: AETAU(:,:,:),PSTAU(:,:,:)  !(NR,LMXTAU,NDIMD)
       REAL(8)   ,ALLOCATABLE  :: VTAU_AE(:,:,:),VTAU_PS(:,:,:) !(NR,LMXTAU,NDIMD), D(EXCDENS)/D(TAU)
       REAL(8)   ,ALLOCATABLE  :: RHO_PAD(:,:,:),TAU_PAD(:,:,:) !(NR,LMXCOM,NDIMD)
-      REAL(8)   ,ALLOCATABLE  :: VXC_PAD(:,:,:)               !(NR,LMXCOM,NDIMD)
+      REAL(8)   ,ALLOCATABLE  :: VXC_PAD(:,:,:),VTAU_PAD(:,:,:) !(NR,LMXCOM,NDIMD)
+      REAL(8)   ,ALLOCATABLE  :: RHO_CORE(:,:,:),TAU_CORE(:,:,:),VTAU_CORE(:,:,:)
       COMPLEX(8),ALLOCATABLE  :: DATH_TAU_AE(:,:),DATH_TAU_PS(:,:) !(LMNX,LMNX)
 !     ******************************************************************
                             CALL TRACE$PUSH('AUGMENTATION$SPHERE')
@@ -553,8 +553,16 @@ END MODULE AUGMENTATION_MODULE
       ALLOCATE(RHO(NR,LMRX,NDIMD))
 !     == CORE ONLY EXCHANGE ENERGY (ALWAYS SPHERICAL -- LMRX=1, NO       ==
 !     == LXCOM PADDING NEEDED) ========================================
-      IF(TTSCANDELOC) CALL AUGMENTATION_XC$SETTAU(NR,1,1,RESHAPE(AETAUCORE,(/NR,1,1/)))
-      CALL AUGMENTATION_XC(GID,NR,1,1,AECORE,COREEXC,AEXCPOT(:,1,1))
+      IF(TTSCANDELOC) THEN
+        ALLOCATE(RHO_CORE(NR,1,1),TAU_CORE(NR,1,1),VTAU_CORE(NR,1,1))
+        RHO_CORE(:,1,1)=AECORE(:)
+        TAU_CORE(:,1,1)=AETAUCORE(:)
+        CALL AUGMENTATION_XC_TSCANDELOC(GID,NR,1,1,RHO_CORE,TAU_CORE &
+     &                                 ,COREEXC,AEXCPOT(:,1:1,1:1),VTAU_CORE)
+        DEALLOCATE(RHO_CORE,TAU_CORE,VTAU_CORE)
+      ELSE
+        CALL AUGMENTATION_XC(GID,NR,1,1,AECORE,COREEXC,AEXCPOT(:,1,1))
+      END IF
       AEXCPOT(:,:,:)=0.D0
 !     == AE-EXCHANGE ENERGY AND POTENTIAL. WHEN NON-SPHERICAL           ==
 !     == (LMXCOM>1), ZERO-PAD RHO/TAU TO THE COMMON LXCOM RANGE BEFORE  ==
@@ -569,17 +577,17 @@ END MODULE AUGMENTATION_MODULE
       RHO(:,1,1)=RHO(:,1,1)+AECORE(:)
       IF(TTSCANDELOC) THEN
         ALLOCATE(RHO_PAD(NR,LMXCOM,NDIMD),TAU_PAD(NR,LMXCOM,NDIMD))
-        ALLOCATE(VXC_PAD(NR,LMXCOM,NDIMD))
+        ALLOCATE(VXC_PAD(NR,LMXCOM,NDIMD),VTAU_PAD(NR,LMXCOM,NDIMD))
         RHO_PAD(:,:,:)=0.D0
         RHO_PAD(:,1:LMRX,:)=RHO(:,:,:)
         TAU_PAD(:,:,:)=0.D0
         TAU_PAD(:,1:LMXTAU,:)=AETAU(:,:,:)
-        CALL AUGMENTATION_XC$SETTAU(NR,LMXCOM,NDIMD,TAU_PAD)
-        CALL AUGMENTATION_XC(GID,NR,LMXCOM,NDIMD,RHO_PAD,AEEXC,VXC_PAD)
+        CALL AUGMENTATION_XC_TSCANDELOC(GID,NR,LMXCOM,NDIMD,RHO_PAD,TAU_PAD &
+     &                                 ,AEEXC,VXC_PAD,VTAU_PAD)
         AEXCPOT(:,:,:)=VXC_PAD(:,1:LMRX,:)
         ALLOCATE(VTAU_AE(NR,LMXTAU,NDIMD))
-        VTAU_AE(:,:,:)=XCVTAU(:,1:LMXTAU,:)
-        DEALLOCATE(RHO_PAD,TAU_PAD,VXC_PAD)
+        VTAU_AE(:,:,:)=VTAU_PAD(:,1:LMXTAU,:)
+        DEALLOCATE(RHO_PAD,TAU_PAD,VXC_PAD,VTAU_PAD)
       ELSE
         CALL AUGMENTATION_XC(GID,NR,LMRX,NDIMD,RHO,AEEXC,AEXCPOT)
       END IF
@@ -589,17 +597,17 @@ END MODULE AUGMENTATION_MODULE
       RHO(:,1,1)=RHO(:,1,1)+PSCORE(:)
       IF(TTSCANDELOC) THEN
         ALLOCATE(RHO_PAD(NR,LMXCOM,NDIMD),TAU_PAD(NR,LMXCOM,NDIMD))
-        ALLOCATE(VXC_PAD(NR,LMXCOM,NDIMD))
+        ALLOCATE(VXC_PAD(NR,LMXCOM,NDIMD),VTAU_PAD(NR,LMXCOM,NDIMD))
         RHO_PAD(:,:,:)=0.D0
         RHO_PAD(:,1:LMRX,:)=RHO(:,:,:)
         TAU_PAD(:,:,:)=0.D0
         TAU_PAD(:,1:LMXTAU,:)=PSTAU(:,:,:)
-        CALL AUGMENTATION_XC$SETTAU(NR,LMXCOM,NDIMD,TAU_PAD)
-        CALL AUGMENTATION_XC(GID,NR,LMXCOM,NDIMD,RHO_PAD,PSEXC,VXC_PAD)
+        CALL AUGMENTATION_XC_TSCANDELOC(GID,NR,LMXCOM,NDIMD,RHO_PAD,TAU_PAD &
+     &                                 ,PSEXC,VXC_PAD,VTAU_PAD)
         PSXCPOT(:,:,:)=VXC_PAD(:,1:LMRX,:)
         ALLOCATE(VTAU_PS(NR,LMXTAU,NDIMD))
-        VTAU_PS(:,:,:)=XCVTAU(:,1:LMXTAU,:)
-        DEALLOCATE(RHO_PAD,TAU_PAD,VXC_PAD)
+        VTAU_PS(:,:,:)=VTAU_PAD(:,1:LMXTAU,:)
+        DEALLOCATE(RHO_PAD,TAU_PAD,VXC_PAD,VTAU_PAD)
       ELSE
         CALL AUGMENTATION_XC(GID,NR,LMRX,NDIMD,RHO,PSEXC,PSXCPOT)
       END IF
@@ -982,7 +990,7 @@ STOP
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
       SUBROUTINE AUGMENTATION_XC(GID,NR,LMRX,NDIMD,RHOIN,EXC,VXC)
-      USE AUGMENTATION_MODULE, ONLY: XCTAU,TXCEXACT
+      USE AUGMENTATION_MODULE, ONLY: XCTAU,XCVTAU,TXCEXACT
 !     **************************************************************************
 !     **                                                                      **
 !     **  CALCULATES THE EXCHANGE AND CORRELATION ENERGY                      **
@@ -1095,7 +1103,9 @@ STOP
 !     ==========================================================================
       CALL POTENTIAL$GETL4('TSCANDELOC',TTSCANDELOC)
       IF(TTSCANDELOC) THEN
-        CALL AUGMENTATION_XC_TSCANDELOC(GID,NR,LMRX,NDIMD,RHOIN,XCTAU,EXC,VXC)
+        IF(ALLOCATED(XCVTAU)) DEALLOCATE(XCVTAU)
+        ALLOCATE(XCVTAU(NR,LMRX,NDIMD))
+        CALL AUGMENTATION_XC_TSCANDELOC(GID,NR,LMRX,NDIMD,RHOIN,XCTAU,EXC,VXC,XCVTAU)
         CALL TRACE$POP
         RETURN
       END IF
@@ -4559,8 +4569,7 @@ END MODULE SCAN_C_MODULE
 !**       AUGMENTATION_MODULE'S XCTAU DECLARATION FOR THE CONVENTION.  **
 !***********************************************************************
 !      .................................................................
-       SUBROUTINE AUGMENTATION_XC_TSCANDELOC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC)
-       USE AUGMENTATION_MODULE, ONLY: XCVTAU
+       SUBROUTINE AUGMENTATION_XC_TSCANDELOC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC,VTAU)
        IMPLICIT NONE
        INTEGER(4),INTENT(IN) :: GID
        INTEGER(4),INTENT(IN) :: NR
@@ -4570,6 +4579,7 @@ END MODULE SCAN_C_MODULE
        REAL(8)   ,INTENT(IN) :: TAUIN(NR,LMRX,NDIMD) ! RAW (NOT Y0-SCALED), SAME LM RANGE AS RHOIN
        REAL(8)   ,INTENT(OUT):: EXC
        REAL(8)   ,INTENT(OUT):: VXC(NR,LMRX,NDIMD)
+       REAL(8)   ,INTENT(OUT):: VTAU(NR,LMRX,NDIMD)
        LOGICAL(4)              :: TCORR
        REAL(8)                :: PI,Y0
        REAL(8)                :: R(NR)
@@ -4595,7 +4605,7 @@ END MODULE SCAN_C_MODULE
        VXC(:,:,:)=0.D0
        CALL RADIAL$R(GID,NR,R)
        CALL DFT$GETL4('CORRELATION',TCORR)
-       IF(ALLOCATED(XCVTAU)) DEALLOCATE(XCVTAU)
+       VTAU(:,:,:)=0.D0
 !
 !      =================================================================
 !      ==  NON-SPHERICAL (LM>1) PATH -- AUGMENTATION_SCAN_NSPH VIA     ==
@@ -4613,8 +4623,7 @@ END MODULE SCAN_C_MODULE
            TAU_UP(:,:)=TAUIN(:,:,1)
            CALL AUGMENTATION_SCAN_NSPH(GID,NR,LX,NTH,NPH,RHO_UP,TAU_UP,CUT &
      &                                 ,.FALSE.,EXC,VXC(:,:,1),VTAU_UP_A,VCUT)
-           ALLOCATE(XCVTAU(NR,LMRX,1))
-           XCVTAU(:,:,1)=VTAU_UP_A(:,:)
+           VTAU(:,:,1)=VTAU_UP_A(:,:)
          ELSE IF(NDIMD.EQ.2) THEN
            ALLOCATE(RHO_DN(NR,LMRX),TAU_DN(NR,LMRX))
            ALLOCATE(VXC_DN(NR,LMRX),VTAU_DN_A(NR,LMRX))
@@ -4630,9 +4639,8 @@ END MODULE SCAN_C_MODULE
            EXC=0.5D0*(EXC_UP+EXC_DN)
            VXC(:,:,1)=0.5D0*(VXC_UP(:,:)+VXC_DN(:,:))
            VXC(:,:,2)=0.5D0*(VXC_UP(:,:)-VXC_DN(:,:))
-           ALLOCATE(XCVTAU(NR,LMRX,2))
-           XCVTAU(:,:,1)=0.5D0*(VTAU_UP_A(:,:)+VTAU_DN_A(:,:))
-           XCVTAU(:,:,2)=0.5D0*(VTAU_UP_A(:,:)-VTAU_DN_A(:,:))
+           VTAU(:,:,1)=0.5D0*(VTAU_UP_A(:,:)+VTAU_DN_A(:,:))
+           VTAU(:,:,2)=0.5D0*(VTAU_UP_A(:,:)-VTAU_DN_A(:,:))
            DEALLOCATE(RHO_DN,TAU_DN,VXC_DN,VTAU_DN_A,VCUT_UP,VCUT_DN)
          ELSE
            CALL ERROR$MSG('TSCANDELOC ONE-CENTER RECONSTRUCTION SUPPORTS')
@@ -4641,7 +4649,7 @@ END MODULE SCAN_C_MODULE
            CALL ERROR$I4VAL('NDIMD',NDIMD)
            CALL ERROR$STOP('AUGMENTATION_XC_TSCANDELOC')
          END IF
-         IF(TCORR) CALL TSCANDELOC_ADDC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC)
+         IF(TCORR) CALL TSCANDELOC_ADDC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC,VTAU)
          DEALLOCATE(CUT,VCUT,RHO_UP,TAU_UP,VXC_UP,VTAU_UP_A)
          RETURN
        END IF
@@ -4658,8 +4666,7 @@ END MODULE SCAN_C_MODULE
      &                                    ,FXC,VXCLOC_UP,VTAU_UP)
          DEALLOCATE(CUT)
          VXC(:,1,1)=VXCLOC_UP(:)
-         ALLOCATE(XCVTAU(NR,1,1))
-         XCVTAU(:,1,1)=VTAU_UP(:)
+         VTAU(:,1,1)=VTAU_UP(:)
        ELSE IF(NDIMD.EQ.2) THEN
          ALLOCATE(CUT(NR)); CUT(:)=1.D0
          RHOT_UP(:)=(RHOIN(:,1,1)+RHOIN(:,1,2))*Y0   ! =2*RHO(SPIN UP)
@@ -4674,9 +4681,8 @@ END MODULE SCAN_C_MODULE
          FXC(:)=0.5D0*(FXC_UP(:)+FXC_DN(:))
          VXC(:,1,1)=0.5D0*(VXCLOC_UP(:)+VXCLOC_DN(:))
          VXC(:,1,2)=0.5D0*(VXCLOC_UP(:)-VXCLOC_DN(:))
-         ALLOCATE(XCVTAU(NR,1,2))
-         XCVTAU(:,1,1)=0.5D0*(VTAU_UP(:)+VTAU_DN(:))
-         XCVTAU(:,1,2)=0.5D0*(VTAU_UP(:)-VTAU_DN(:))
+         VTAU(:,1,1)=0.5D0*(VTAU_UP(:)+VTAU_DN(:))
+         VTAU(:,1,2)=0.5D0*(VTAU_UP(:)-VTAU_DN(:))
        ELSE
          CALL ERROR$MSG('TSCANDELOC ONE-CENTER RECONSTRUCTION SUPPORTS')
          CALL ERROR$MSG('NDIMD=1 (SPIN-RESTRICTED) OR NDIMD=2 (COLLINEAR')
@@ -4686,24 +4692,24 @@ END MODULE SCAN_C_MODULE
        END IF
        WORK(:)=FXC(:)*R(:)**2
        CALL RADIAL$INTEGRAL(GID,NR,WORK,EXC)
-       IF(TCORR) CALL TSCANDELOC_ADDC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC)
+       IF(TCORR) CALL TSCANDELOC_ADDC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC,VTAU)
        RETURN
        END SUBROUTINE AUGMENTATION_XC_TSCANDELOC
 !
 !      .................................................................
-       SUBROUTINE TSCANDELOC_ADDC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC)
+       SUBROUTINE TSCANDELOC_ADDC(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,EXC,VXC,VTAU)
 !      *****************************************************************
 !      **  ADDS THE SPIN-POLARIZED SCAN CORRELATION (SCANC_ONECENTER)  **
 !      **  TO THE SPIN-SCALED ONE-CENTER EXCHANGE OF                  **
-!      **  AUGMENTATION_XC_TSCANDELOC: ENERGY, POTENTIAL AND XCVTAU.  **
+!      **  AUGMENTATION_XC_TSCANDELOC: ENERGY, POTENTIAL AND VTAU.    **
 !      *****************************************************************
-       USE AUGMENTATION_MODULE, ONLY: XCVTAU
        IMPLICIT NONE
        INTEGER(4),INTENT(IN)   :: GID,NR,LMRX,NDIMD
        REAL(8)   ,INTENT(IN)   :: RHOIN(NR,LMRX,NDIMD)
        REAL(8)   ,INTENT(IN)   :: TAUIN(NR,LMRX,NDIMD)
        REAL(8)   ,INTENT(INOUT):: EXC
        REAL(8)   ,INTENT(INOUT):: VXC(NR,LMRX,NDIMD)
+       REAL(8)   ,INTENT(INOUT):: VTAU(NR,LMRX,NDIMD)
        REAL(8)                 :: CUT(NR),VCUT(NR),EC
        REAL(8)                 :: VC(NR,LMRX,NDIMD),VTC(NR,LMRX,NDIMD)
 !      *****************************************************************
@@ -4711,7 +4717,7 @@ END MODULE SCAN_C_MODULE
        CALL SCANC_ONECENTER(GID,NR,LMRX,NDIMD,RHOIN,TAUIN,CUT,EC,VC,VTC,VCUT)
        EXC=EXC+EC
        VXC(:,:,:)=VXC(:,:,:)+VC(:,:,:)
-       XCVTAU(:,:,1)=XCVTAU(:,:,1)+VTC(:,:,1)
+       VTAU(:,:,1)=VTAU(:,:,1)+VTC(:,:,1)
        RETURN
        END SUBROUTINE TSCANDELOC_ADDC
 !
