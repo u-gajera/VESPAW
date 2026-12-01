@@ -5193,6 +5193,9 @@ RETURN
 !     ************P.E. BLOECHL, TU-CLAUSTHAL (2005)*********************
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_WILL_OFFLOAD_PROJ &
+     &                             ,VESPAW$GPU_PROCACHE_SELECT &
+     &                             ,VESPAW$GPU_FORCE_NONLOCAL
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)  :: NAT
       INTEGER(4),INTENT(IN)  :: LMNXX
@@ -5225,6 +5228,12 @@ RETURN
       LOGICAL(4)             :: TFOCK       ! PLANE-WAVE FOCK EXCHANGE
       COMPLEX(8),ALLOCATABLE :: HPJF(:,:,:) ! (1,NBH,NPRO) FOCK PROJECTOR PART
       COMPLEX(8),ALLOCATABLE :: HPSIF(:,:,:)  ! (NGL,NDIM,NBH) (NOT USED)
+      LOGICAL(4)             :: TPROHIT,TDONE_F
+      INTEGER(4)             :: LMN_I,IPRO_CUR
+      INTEGER(4),ALLOCATABLE :: PRO_TO_ATOM(:)
+      INTEGER(4),ALLOCATABLE :: MINUSG_F(:)
+      COMPLEX(8),ALLOCATABLE :: DEDPROJ1_ALL(:,:)
+      REAL(8)   ,ALLOCATABLE :: FORCE_K(:,:)
 !     ******************************************************************
                               CALL TRACE$PUSH('WAVES$FORCE')
                               CALL TIMING$CLOCKON('W:FORCE')
@@ -5303,6 +5312,82 @@ RETURN
 !         ======================================================================
 !         ==                                                                  ==
 !         ======================================================================
+          IF(.NOT.TSTRESS &
+     &       .AND.VESPAW$GPU_WILL_OFFLOAD_PROJ(NGL,NDIM,NBH,MAP%NPRO)) THEN
+            CALL VESPAW$GPU_PROCACHE_SELECT(GSET%ID,NAT,NGL,MAP%NPRO,R,TPROHIT)
+            IF(.NOT.TPROHIT) THEN
+              CALL WAVES_FULLPRO_GPU(MAP,GSET,NAT,R,NGL,MAP%NPRO,TPROHIT)
+            END IF
+            IF(TPROHIT) THEN
+              ALLOCATE(DEDPROJ1_ALL(NDIM*NBH,MAP%NPRO))
+              ALLOCATE(PRO_TO_ATOM(MAP%NPRO))
+              ALLOCATE(FORCE_K(3,NAT))
+              IF(TINV.AND..NOT.GSET%TSUPER) THEN
+                ALLOCATE(MINUSG_F(NGL))
+                CALL PLANEWAVE$GET_MINUSG(NGL,MINUSG_F)
+              ELSE
+                ALLOCATE(MINUSG_F(1))
+                MINUSG_F(1)=0
+              END IF
+              IPRO=1
+              DO IAT=1,NAT
+                ISP=MAP%ISP(IAT)
+                CALL SETUP$ISELECT(ISP)
+                LMNX=MAP%LMNX(ISP)
+                LNX=MAP%LNX(ISP)
+                ALLOCATE(DO1(LNX,LNX))
+                CALL SETUP$GETR8A('DO',LNX*LNX,DO1)
+                ALLOCATE(DEDPROJ(NDIM,NBH,LMNX))
+                ALLOCATE(DH1(LMNX,LMNX,NDIM**2))
+                IF(NDIM.EQ.1) THEN
+                  DH1(:,:,1)=DH(1:LMNX,1:LMNX,ISPIN,IAT)
+                ELSE
+                  DH1(:,:,:)=DH(1:LMNX,1:LMNX,:,IAT)
+                END IF
+                CALL WAVES_DEDPROJ(NDIM,NBH,NB,LNX,MAP%LOX(1:LNX,ISP),LMNX &
+     &                            ,OCC(:,IKPT,ISPIN) &
+     &                            ,THIS%PROJ(:,:,IPRO:IPRO+LMNX-1),DH1,DO1 &
+     &                            ,THIS%RLAM0,DEDPROJ)
+                DEALLOCATE(DH1)
+                DEALLOCATE(DO1)
+                IF(ASSOCIATED(THIS%HTBC_NEW)) THEN
+                  CALL WAVES_FORCE_ADDHTBC(NDIM,NBH,NB,LMNX,OCC(:,IKPT,ISPIN) &
+     &                                    ,THIS%HTBC_NEW(:,:,IPRO:IPRO+LMNX-1),DEDPROJ)
+                END IF
+                IF(TFOCK) THEN
+                  CALL WAVES_FORCE_ADDHTBC(NDIM,NBH,NB,LMNX,OCC(:,IKPT,ISPIN) &
+     &                                    ,HPJF(:,:,IPRO:IPRO+LMNX-1),DEDPROJ)
+                END IF
+                DO LMN_I=1,LMNX
+                  IPRO_CUR=IPRO+LMN_I-1
+                  PRO_TO_ATOM(IPRO_CUR)=IAT
+                  IF(GSET%TSUPER) THEN
+                    DEDPROJ1_ALL(:,IPRO_CUR)=CMPLX(REAL(CONJG( &
+     &                RESHAPE(DEDPROJ(:,:,LMN_I),(/NDIM*NBH/))),KIND=8),0.D0,KIND=8)
+                  ELSE
+                    DEDPROJ1_ALL(:,IPRO_CUR)=CONJG( &
+     &                RESHAPE(DEDPROJ(:,:,LMN_I),(/NDIM*NBH/)))
+                  END IF
+                END DO
+                DEALLOCATE(DEDPROJ)
+                IPRO=IPRO+LMNX
+                CALL SETUP$UNSELECT()
+              END DO
+              CALL VESPAW$GPU_FORCE_NONLOCAL(NGL,NDIM,NBH,NAT,MAP%NPRO &
+     &             ,GSET%TSUPER,TINV,GWEIGHT,GVEC,MINUSG_F,THIS%PSI0 &
+     &             ,DEDPROJ1_ALL,PRO_TO_ATOM,FORCE_K,TDONE_F)
+              DEALLOCATE(MINUSG_F)
+              IF(TDONE_F) THEN
+                FORCE(:,:)=FORCE(:,:)+FORCE_K(:,:)
+                DEALLOCATE(DEDPROJ1_ALL,PRO_TO_ATOM,FORCE_K)
+                IF(TFOCK) DEALLOCATE(HPJF)
+                DEALLOCATE(GIJ)
+                DEALLOCATE(GVEC)
+                CYCLE
+              END IF
+              DEALLOCATE(DEDPROJ1_ALL,PRO_TO_ATOM,FORCE_K)
+            END IF
+          END IF
           IPRO=1
           DO IAT=1,NAT
             ISP=MAP%ISP(IAT)
@@ -5885,6 +5970,106 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       END 
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE WAVES_HPSI_OPSI(MAP,GSET,ISPIN,NGL,NDIM,NDIMD,NB,NBH,NPRO &
+     &                          ,LMNXX,NAT,NRL,PSI,POT,R,PROJ,DH,HPSI,OPSI)
+!     **************************************************************************
+!     **  JOINT H|PSI> AND O|PSI> EVALUATION SHARING A SINGLE GPU             **
+!     **  PROJECTOR MATRIX STREAM (FUSED ADDPRO_PAIR)                         **
+!     **************************************************************************
+      USE WAVES_MODULE, ONLY: MAP_TYPE,GSET_TYPE,LTSCANDELOC,VTAU_W &
+     &                       ,NKPTL,IKPTSELECTED
+      USE VESPAW_GPU_MODULE, ONLY: VESPAW$GPU_WILL_OFFLOAD_PROJ &
+     &                            ,VESPAW$GPU_PROCACHE_SELECT &
+     &                            ,VESPAW$GPU_ADDPRO_PAIR
+      IMPLICIT NONE
+      INTEGER(4)     ,INTENT(IN) :: ISPIN
+      TYPE(MAP_TYPE) ,INTENT(IN) :: MAP
+      TYPE(GSET_TYPE),INTENT(IN) :: GSET
+      INTEGER(4)     ,INTENT(IN) :: NGL,NDIM,NDIMD,NB,NBH,NPRO,LMNXX,NAT,NRL
+      COMPLEX(8)     ,INTENT(IN) :: PSI(NGL,NDIM,NBH)
+      REAL(8)        ,INTENT(IN) :: POT(NRL,NDIM**2)
+      REAL(8)        ,INTENT(IN) :: R(3,NAT)
+      COMPLEX(8)     ,INTENT(IN) :: PROJ(NDIM,NBH,NPRO)
+      COMPLEX(8)     ,INTENT(IN) :: DH(LMNXX,LMNXX,NDIMD,NAT)
+      COMPLEX(8)     ,INTENT(OUT):: HPSI(NGL,NDIM,NBH)
+      COMPLEX(8)     ,INTENT(OUT):: OPSI(NGL,NDIM,NBH)
+      COMPLEX(8)     ,ALLOCATABLE:: HPROJ(:,:,:),OPROJ(:,:,:)
+      REAL(8)                    :: VTAUDUMMY(NRL)
+      LOGICAL(4)                 :: THYBRID,TFOCK,TGPUDONE,TPROHIT
+      REAL(8)        ,ALLOCATABLE:: XK(:,:)
+      COMPLEX(8)     ,ALLOCATABLE:: HPROJHYB(:,:,:)
+      INTEGER(4)                 :: IB,NGAMMAHPSI
+      LOGICAL(4),SAVE            :: TFULLPRODIAGCHECKED=.FALSE.
+      LOGICAL(4),SAVE            :: TFULLPRODIAG=.FALSE.
+      CHARACTER(16)              :: CENVFULLPRODIAG
+!     **************************************************************************
+      IF(.NOT.TFULLPRODIAGCHECKED) THEN
+        CALL GET_ENVIRONMENT_VARIABLE('VESPAW_SCAN0R_SWAP_DIAG',CENVFULLPRODIAG)
+        TFULLPRODIAG=(LEN_TRIM(CENVFULLPRODIAG).GT.0)
+        TFULLPRODIAGCHECKED=.TRUE.
+      END IF
+CALL TIMING$CLOCKON('W:HPSI.VPSI')
+      IF(LTSCANDELOC.AND.ALLOCATED(VTAU_W)) THEN
+        CALL WAVES_VPSI(GSET,NGL,NDIM,NBH,NRL,PSI,POT,VTAU_W(1,ISPIN),HPSI)
+      ELSE
+        VTAUDUMMY(:)=0.D0
+        CALL WAVES_VPSI(GSET,NGL,NDIM,NBH,NRL,PSI,POT,VTAUDUMMY,HPSI)
+      END IF
+CALL TIMING$CLOCKOFF('W:HPSI.VPSI')
+CALL TIMING$CLOCKON('W:HPSI.HPROJ')
+      ALLOCATE(HPROJ(NDIM,NBH,NPRO))
+      CALL WAVES_HPROJ_ALL(MAP,ISPIN,NDIM,NDIMD,NBH,LMNXX,NAT,NPRO &
+     &                    ,DH,PROJ,HPROJ)
+CALL TIMING$CLOCKOFF('W:HPSI.HPROJ')
+      CALL LMTO$GETL4('ON',THYBRID)
+      IF(THYBRID.AND.IKPTSELECTED.GT.0) THEN
+        ALLOCATE(XK(3,NKPTL))
+        CALL WAVES_DYNOCCGETR8A('XK',3*NKPTL,XK)
+        ALLOCATE(HPROJHYB(NDIM,NBH,NPRO))
+        CALL LMTO$APPLYHAMILOP(XK(:,IKPTSELECTED),ISPIN,NDIM,NBH,NPRO,PROJ &
+     &                        ,HPROJHYB)
+        HPROJ=HPROJ+HPROJHYB
+        DEALLOCATE(HPROJHYB)
+        DEALLOCATE(XK)
+      END IF
+      ALLOCATE(OPROJ(NDIM,NBH,NPRO))
+      CALL WAVES_OPROJ_ALL(MAP,NDIM,NBH,NPRO,PROJ,OPROJ)
+      OPSI(:,:,:)=PSI(:,:,:)
+      CALL FOCK$GETL4('ON',TFOCK)
+      IF(TFOCK) CALL FOCK$APPLY(GSET%ID,ISPIN,NGL,NDIM,NBH,NPRO,PSI &
+     &                         ,PROJ,HPSI,HPROJ)
+      TGPUDONE=.FALSE.
+      IF(.NOT.TFULLPRODIAG.AND. &
+     &   VESPAW$GPU_WILL_OFFLOAD_PROJ(NGL,NDIM,2*NBH,NPRO)) THEN
+        CALL VESPAW$GPU_PROCACHE_SELECT(GSET%ID,NAT,NGL,NPRO,R,TPROHIT)
+        IF(.NOT.TPROHIT) CALL WAVES_FULLPRO_GPU(MAP,GSET,NAT,R,NGL,NPRO,TPROHIT)
+        IF(TPROHIT) THEN
+          CALL VESPAW$GPU_ADDPRO_PAIR(NGL,NDIM,NBH,NPRO,HPROJ,OPROJ &
+     &                               ,HPSI,OPSI,TGPUDONE)
+        END IF
+      END IF
+      IF(.NOT.TGPUDONE) THEN
+CALL TIMING$CLOCKON('W:HPSI.ADDPRO')
+        CALL WAVES_ADDPRO(MAP,GSET,NAT,R,NGL,NDIM,NBH,NPRO,HPSI,HPROJ)
+CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
+        CALL WAVES_ADDPRO(MAP,GSET,NAT,R,NGL,NDIM,NBH,NPRO,OPSI,OPROJ)
+      END IF
+      DEALLOCATE(HPROJ,OPROJ)
+      IF(GSET%TSUPER) THEN
+        CALL PLANEWAVE$GETI4('NGAMMA',NGAMMAHPSI)
+        IF(NGAMMAHPSI.NE.0) THEN
+          DO IB=1,NBH
+            HPSI(NGAMMAHPSI,1,IB)=CMPLX(REAL(HPSI(NGAMMAHPSI,1,IB),KIND=8) &
+     &                                  ,0.D0,KIND=8)
+            OPSI(NGAMMAHPSI,1,IB)=CMPLX(REAL(OPSI(NGAMMAHPSI,1,IB),KIND=8) &
+     &                                  ,0.D0,KIND=8)
+          ENDDO
+        END IF
+      END IF
+      RETURN
+      END 
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
       SUBROUTINE WAVES_VPSI(GSET,NGL,NDIM,NBH,NRL,PSI,V,VTAU,HPSI)
 !     **************************************************************************
 !     **                                                                      **
@@ -5947,19 +6132,19 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     ==  SMALL ON ANY MODERN MACHINE FOR REALISTIC NRL*NBH (VERIFIED ON A    ==
 !     ==  REAL RUN, NOT ASSUMED) -- SEE THE DEV NOTES, PHASE 1.           ==
 !     ==========================================================================
-      IF(VESPAW$GPU_ENABLED().AND..NOT.GSET%TSUPER) THEN
+      IF(VESPAW$GPU_ENABLED().AND.(.NOT.GSET%TSUPER.OR.NDIM.EQ.1)) THEN
         ALLOCATE(G2(NGL))
         CALL PLANEWAVE$GETR8A('G2',NGL,G2)
         IF(TBUCKET) THEN
-          CALL PLANEWAVE$GPU_VPSI_TRY(NGL,NDIM,NBH,NRL,.FALSE.,.TRUE. &
+          CALL PLANEWAVE$GPU_VPSI_TRY(NGL,NDIM,NBH,NRL,GSET%TSUPER,.TRUE. &
      &                               ,G2,GSET%BUCKET,V,PSI,HPSI,TGPUDONE)
         ELSE
           BKT_DUMMY(1)=0.D0
-          CALL PLANEWAVE$GPU_VPSI_TRY(NGL,NDIM,NBH,NRL,.FALSE.,.FALSE. &
+          CALL PLANEWAVE$GPU_VPSI_TRY(NGL,NDIM,NBH,NRL,GSET%TSUPER,.FALSE. &
      &                               ,G2,BKT_DUMMY,V,PSI,HPSI,TGPUDONE)
         END IF
-        DEALLOCATE(G2)
         IF(TGPUDONE) THEN
+          DEALLOCATE(G2)
           IF(LTSCANDELOC) THEN
             ALLOCATE(HTAUPSI(NGL,NDIM,NBH))
             CALL WAVES_TAUHPSI(NGL,NRL,NDIM,NBH,VTAU,PSI,HTAUPSI)
@@ -6052,8 +6237,10 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     ==========================================================================
 !     ==  ADD KINETIC ENERGY CONTRIBUTION                                     ==
 !     ==========================================================================
-      ALLOCATE(G2(NGL))
-      CALL PLANEWAVE$GETR8A('G2',NGL,G2)
+      IF(.NOT.ALLOCATED(G2)) THEN
+        ALLOCATE(G2(NGL))
+        CALL PLANEWAVE$GETR8A('G2',NGL,G2)
+      END IF
       DO IB=1,NBH
         DO IDIM=1,NDIM
           DO IG=1,NGL
@@ -6765,9 +6952,9 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       LNXX=MAXVAL(MAP%LNX)
       TGPUDONE=.FALSE.
       IF(VESPAW$GPU_ENABLED().AND..NOT.TFULLPRODIAG) THEN
-        CALL VESPAW$GPU_EXPANDPRO_ALL(NGL,NAT,MAP%NSP,LMNXX,MAP%LNXX &
+        CALL VESPAW$GPU_EXPANDPRO_ALL(GSET%ID,NGL,NAT,MAP%NSP,LMNXX,MAP%LNXX &
      &     ,MAP%LMX,MAP%NBAREPRO,NPRO,MAP%ISP,MAP%LNX,MAP%LMNX,MAP%LOX &
-     &     ,R,GVEC,GSET%PRO,GSET%YLM,PROCACHEPRO,TGPUDONE)
+     &     ,R,GVEC,GSET%PRO,GSET%YLM,.TRUE.,PROCACHEPRO,TGPUDONE)
       END IF
       IF(.NOT.TGPUDONE) THEN
         ALLOCATE(PRO(NGL,LMNXX))
@@ -6815,6 +7002,38 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       END
 !
 !     ..................................................................
+      SUBROUTINE WAVES_FULLPRO_GPU(MAP,GSET,NAT,R,NGL,NPRO,TDONE)
+!     ******************************************************************
+!     ** BUILDS FULL PROJECTOR ARRAY DIRECTLY IN THE GPU LRU CACHE SLOT **
+!     ** WITHOUT ALLOCATING HOST PROCACHEPRO OR DOING A D2H DOWNLOAD.   **
+!     ******************************************************************
+      USE WAVES_MODULE, ONLY : MAP_TYPE,GSET_TYPE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_EXPANDPRO_ALL
+      IMPLICIT NONE
+      TYPE(MAP_TYPE) ,INTENT(IN)  :: MAP
+      TYPE(GSET_TYPE),INTENT(IN)  :: GSET
+      INTEGER(4)     ,INTENT(IN)  :: NAT
+      REAL(8)        ,INTENT(IN)  :: R(3,NAT)
+      INTEGER(4)     ,INTENT(IN)  :: NGL
+      INTEGER(4)     ,INTENT(IN)  :: NPRO
+      LOGICAL(4)     ,INTENT(OUT) :: TDONE
+      REAL(8)        ,ALLOCATABLE :: GVEC(:,:)
+      COMPLEX(8)                  :: DUMMY_PRO(1)
+      INTEGER(4)                  :: LMNXX
+!     ******************************************************************
+      TDONE=.FALSE.
+      ALLOCATE(GVEC(3,NGL))
+      CALL PLANEWAVE$GETR8A('GVEC',3*GSET%NGL,GVEC)
+      LMNXX=MAXVAL(MAP%LMNX)
+      DUMMY_PRO(1)=(0.D0,0.D0)
+      CALL VESPAW$GPU_EXPANDPRO_ALL(GSET%ID,NGL,NAT,MAP%NSP,LMNXX,MAP%LNXX &
+     &   ,MAP%LMX,MAP%NBAREPRO,NPRO,MAP%ISP,MAP%LNX,MAP%LMNX,MAP%LOX &
+     &   ,R,GVEC,GSET%PRO,GSET%YLM,.FALSE.,DUMMY_PRO,TDONE)
+      DEALLOCATE(GVEC)
+      RETURN
+      END
+!
+!     ..................................................................
       SUBROUTINE WAVES_PROJECTIONS(MAP,GSET,NAT,R,NGL,NDIM,NB,NPRO,PSI,PROPSI)
 !     ******************************************************************
 !     **                                                              **
@@ -6823,7 +7042,9 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     **                                                              **
 !     *******************************************P.E. BLOECHL, (1998)***
       USE WAVES_MODULE, ONLY : MAP_TYPE,GSET_TYPE,PROCACHEPRO
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_PROJECTIONS
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_PROJECTIONS &
+     &                             ,VESPAW$GPU_WILL_OFFLOAD_PROJ &
+     &                             ,VESPAW$GPU_PROCACHE_SELECT
       IMPLICIT NONE
       TYPE(MAP_TYPE) ,INTENT(IN) :: MAP
       TYPE(GSET_TYPE),INTENT(IN) :: GSET
@@ -6837,7 +7058,10 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       COMPLEX(8)     ,INTENT(OUT):: PROPSI(NDIM,NB,NPRO) !
       COMPLEX(8)     ,ALLOCATABLE:: PROPSI1(:,:)  !(NPRO,NDIM*NB)
       INTEGER(4)                 :: IPRO,IB,IDIM,ICOL,NGAMMA_META
-      LOGICAL(4)                 :: TSUP_META
+      LOGICAL(4)                 :: TSUP_META,TGPUDONE,TPROHIT
+      LOGICAL(4),SAVE            :: TFULLPRODIAGCHECKED=.FALSE.
+      LOGICAL(4),SAVE            :: TFULLPRODIAG=.FALSE.
+      CHARACTER(16)              :: CENVFULLPRODIAG
       REAL(8)                    :: GW_META
 !     ******************************************************************
                                 CALL TIMING$CLOCKON('WAVES_PROJECTIONS')
@@ -6853,6 +7077,11 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
         CALL ERROR$MSG('INCONSISTENT NGL')
         CALL ERROR$STOP('WAVES_PROJECTIONS')
       END IF
+      IF(.NOT.TFULLPRODIAGCHECKED) THEN
+        CALL GET_ENVIRONMENT_VARIABLE('VESPAW_SCAN0R_SWAP_DIAG',CENVFULLPRODIAG)
+        TFULLPRODIAG=(LEN_TRIM(CENVFULLPRODIAG).GT.0)
+        TFULLPRODIAGCHECKED=.TRUE.
+      END IF
 !
 !     ==================================================================
 !     ==  <PRO|PSI>, ONE COMBINED SCALAR-PRODUCT CALL OVER *ALL* ATOMS ==
@@ -6863,13 +7092,28 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     ==  LESS EFFICIENT THAN ONE CALL WITH K=NPRO~O(500). SEE          ==
 !     ==  THE DEV NOTES, 2026-09-07.                                ==
 !     ==================================================================
+      IF(.NOT.TFULLPRODIAG.AND.VESPAW$GPU_WILL_OFFLOAD_PROJ(NGL,NDIM,NB,NPRO)) THEN
+        CALL VESPAW$GPU_PROCACHE_SELECT(GSET%ID,NAT,NGL,NPRO,R,TPROHIT)
+        IF(.NOT.TPROHIT) CALL WAVES_FULLPRO_GPU(MAP,GSET,NAT,R,NGL,NPRO,TPROHIT)
+        IF(TPROHIT) THEN
+          CALL PLANEWAVE$GET_SCALAR_META(TSUP_META,NGAMMA_META,GW_META)
+          CALL VESPAW$GPU_PROJECTIONS(NGL,NDIM,NB,NPRO,TSUP_META,NGAMMA_META &
+     &                               ,GW_META,PSI,PROPSI,TGPUDONE)
+          IF(TGPUDONE) THEN
+                               CALL TIMING$CLOCKOFF('WAVES_PROJECTIONS')
+            RETURN
+          END IF
+        END IF
+      END IF
       CALL WAVES_FULLPRO(MAP,GSET,NAT,R,NGL,NPRO)
       IF(VESPAW$GPU_ENABLED()) THEN
         CALL PLANEWAVE$GET_SCALAR_META(TSUP_META,NGAMMA_META,GW_META)
         CALL VESPAW$GPU_PROJECTIONS(NGL,NDIM,NB,NPRO,TSUP_META,NGAMMA_META &
-     &                             ,GW_META,PSI,PROPSI)
+     &                             ,GW_META,PSI,PROPSI,TGPUDONE)
+        IF(TGPUDONE) THEN
                                CALL TIMING$CLOCKOFF('WAVES_PROJECTIONS')
-        RETURN
+          RETURN
+        END IF
       END IF
       ALLOCATE(PROPSI1(NPRO,NDIM*NB))
       CALL PLANEWAVE$SCALARPRODUCT(' ',NGL,1,NPRO,PROCACHEPRO,NDIM*NB,PSI,PROPSI1)
@@ -6895,7 +7139,9 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     **                                                              **
 !     *******************************************P.E. BLOECHL, (1998)***
       USE WAVES_MODULE, ONLY : MAP_TYPE,GSET_TYPE,PROCACHEPRO
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_ADDPRO
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_ADDPRO &
+     &                             ,VESPAW$GPU_WILL_OFFLOAD_PROJ &
+     &                             ,VESPAW$GPU_PROCACHE_SELECT
       IMPLICIT NONE
       TYPE(MAP_TYPE) ,INTENT(IN) :: MAP
       TYPE(GSET_TYPE),INTENT(IN) :: GSET
@@ -6907,6 +7153,7 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       INTEGER(4)     ,INTENT(IN) :: NPRO       ! #(PROJECTIONS)
       COMPLEX(8)     ,INTENT(INOUT) :: PSI(NGL,NDIM,NB)  !WAVEFUNCTIONS
       COMPLEX(8)     ,INTENT(IN) :: PROPSI(NDIM,NB,NPRO) !
+      LOGICAL(4)                 :: TGPUDONE,TPROHIT
 !     ******************************************************************
                                  CALL TIMING$CLOCKON('WAVES_ADDPRO')
 !
@@ -6931,11 +7178,24 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     ==  FAR LESS EFFICIENT THAN ONE CALL WITH K=NPRO~O(500). SEE     ==
 !     ==  THE DEV NOTES, 2026-09-07.                               ==
 !     ==================================================================
+      IF(VESPAW$GPU_WILL_OFFLOAD_PROJ(NGL,NDIM,NB,NPRO)) THEN
+        CALL VESPAW$GPU_PROCACHE_SELECT(GSET%ID,NAT,NGL,NPRO,R,TPROHIT)
+        IF(.NOT.TPROHIT) CALL WAVES_FULLPRO_GPU(MAP,GSET,NAT,R,NGL,NPRO,TPROHIT)
+        IF(TPROHIT) THEN
+          CALL VESPAW$GPU_ADDPRO(NGL,NDIM,NB,NPRO,PROPSI,PSI,TGPUDONE)
+          IF(TGPUDONE) THEN
+                                 CALL TIMING$CLOCKOFF('WAVES_ADDPRO')
+            RETURN
+          END IF
+        END IF
+      END IF
       CALL WAVES_FULLPRO(MAP,GSET,NAT,R,NGL,NPRO)
       IF(VESPAW$GPU_ENABLED()) THEN
-        CALL VESPAW$GPU_ADDPRO(NGL,NDIM,NB,NPRO,PROPSI,PSI)
+        CALL VESPAW$GPU_ADDPRO(NGL,NDIM,NB,NPRO,PROPSI,PSI,TGPUDONE)
+        IF(TGPUDONE) THEN
                                  CALL TIMING$CLOCKOFF('WAVES_ADDPRO')
-        RETURN
+          RETURN
+        END IF
       END IF
 !     == PSI=PSI+PRO*TRANSPOSE(PROPSI), ZERO-COPY DIRECT ZGEMM ON      ==
 !     == (NDIM*NB,NPRO) MEMORY LAYOUT                                  ==
@@ -7130,7 +7390,9 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     **                                                                      **
 !     *******************************************P.E. BLOECHL, (1999)***********
       USE WAVES_MODULE, ONLY : GSET_TYPE,GSET,MAP,TBUCKET,EPWPSI0,D2EPWPSI &
-     &                         ,NKPTL,WAVES_SELECTWV,TSTRESSX
+     &                         ,NKPTL,WAVES_SELECTWV,TSTRESSX,PROCACHEID
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED &
+     &                             ,VESPAW$GPU_INVALIDATE_GSET
       IMPLICIT NONE
       REAL(8)        ,ALLOCATABLE   :: G2(:)
       REAL(8)        ,ALLOCATABLE   :: GVEC(:,:)
@@ -7143,6 +7405,8 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       REAL(8)                       :: MING2,MING,DG,ABSG
 !     ******************************************************************
                               CALL TRACE$PUSH('WAVES_UPDATEGSET')
+      PROCACHEID=''
+      IF(VESPAW$GPU_ENABLED()) CALL VESPAW$GPU_INVALIDATE_GSET()
 !
 !     ==================================================================
 !     ==  UPDATE RADIAL PROJECTOR FUNCTIONS                           ==

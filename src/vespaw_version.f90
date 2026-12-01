@@ -96,8 +96,8 @@
       CHARACTER(64) :: PCOMPILER='UNKNOWN'
       CHARACTER(32) :: PMPI='UNKNOWN'
       CHARACTER(32) :: PBLAS='UNKNOWN'
-      CHARACTER(16) :: PFFT='UNKNOWN'
-      CHARACTER(16) :: PGPU='UNKNOWN'
+      CHARACTER(32) :: PFFT='UNKNOWN'
+      CHARACTER(64) :: PGPU='UNKNOWN'
       CHARACTER(64) :: PBUILT='UNKNOWN'
       LOGICAL(4)    :: PSET=.FALSE.
       END MODULE PROVENANCE_MODULE
@@ -183,8 +183,8 @@
       CHARACTER(64)           :: COMPILERSTR
       CHARACTER(32)           :: MPISTR
       CHARACTER(32)           :: BLASSTR
-      CHARACTER(16)           :: FFTSTR
-      CHARACTER(16)           :: GPUSTR
+      CHARACTER(32)           :: FFTSTR
+      CHARACTER(64)           :: GPUSTR
       CHARACTER(12)           :: LBL
       INTEGER(4)              :: I1,I2
 !     **************************************************************************
@@ -240,7 +240,11 @@
       BLASSTR='generic BLAS/LAPACK'
 #ENDIF
 #IF DEFINED(CPPVAR_FFT_FFTW3)
+#IF DEFINED(CPPVAR_GPU_CUDA)
+      FFTSTR='FFTW3 + cuFFT (GPU)'
+#ELSE
       FFTSTR='FFTW3'
+#ENDIF
 #ELIF DEFINED(CPPVAR_FFT_FFTW)
       FFTSTR='FFTW2'
 #ELIF DEFINED(CPPVAR_FFT_ESSL)
@@ -255,11 +259,7 @@
       FFTSTR='unknown'
 #ENDIF
 #IF DEFINED(CPPVAR_GPU_CUDA)
-#IF DEFINED(CPPVAR_FFT_CUFFT)
       GPUSTR='CUDA (cuFFT + cuBLAS + cuSOLVER + kernels)'
-#ELSE
-      GPUSTR='CUDA (cuBLAS + cuSOLVER + kernels)'
-#ENDIF
 #ELIF DEFINED(CPPVAR_FFT_CUFFT)
       GPUSTR='CUDA (cuFFT)'
 #ELSE
