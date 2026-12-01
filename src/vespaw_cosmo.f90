@@ -1485,7 +1485,6 @@ CALL MADELUNG(NAT,RBAS,RAT,QATBAR,ETOT1,V1,F1)
 !     ======================================================================
 !     ==  COMPOSE ENERGY                                                  ==
 !     ======================================================================
-      ENONPOLAR=ENONPOLAR+GAMMA
       ETOT=EBLANK+ENONPOLAR+ESELF
 !PRINT*,'COSMO EBLANK',EBLANK
 !PRINT*,'COSMO ENONPOLAR',ENONPOLAR
@@ -1761,6 +1760,7 @@ INTEGER(4) :: NFILINFO
 !     =======================================================================
 !     == SETUP DATA THAT DEPEND ONLY ON POSITIONS BUT NOT THE CHARGES      ==
 !     =======================================================================
+      NITER=1
       IF(TADIABATIC) THEN
         NITER=1000
         CALL OPTFRIC$SELECT('COSMO')

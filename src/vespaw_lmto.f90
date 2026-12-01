@@ -4450,7 +4450,7 @@ PRINT*,'ENERGY FROM LMTO INTERFACE ',ETOT
           CLMAT(I1DN:F1DN,I2DN:F2DN)=0.5D0*( MAT(:,:,1)-MAT(:,:,2) )
         ELSE IF(NDIMD.EQ.4) THEN
           CLMAT(I1UP:F1UP,I2UP:F2UP)=0.5D0*( MAT(:,:,1)+   MAT(:,:,4) )
-          CLMAT(I1UP:F1UP,I2UP:F2UP)=0.5D0*( MAT(:,:,1)+   MAT(:,:,4) )
+          CLMAT(I1DN:F1DN,I2DN:F2DN)=0.5D0*( MAT(:,:,1)-   MAT(:,:,4) )
           CLMAT(I1UP:F1UP,I2DN:F2DN)=0.5D0*( MAT(:,:,2)-CI*MAT(:,:,3) )
           CLMAT(I1DN:F1DN,I2UP:F2UP)=0.5D0*( MAT(:,:,2)+CI*MAT(:,:,3) )
         ELSE
@@ -5064,7 +5064,7 @@ END IF
      &                       ,POTPAR1 &
      &                       ,TOFFSITE,HYBRIDSETTING,HFWEIGHT &
      &                       ,TCTE &
-     &                       ,IDCTYPE &
+     &                       ,IDCTYPE,LTSCANCORR &
      &                       ,PERIODICMAT2_TYPE
       USE MPE_MODULE
       IMPLICIT NONE
@@ -5143,7 +5143,7 @@ REAL(8)   ,ALLOCATABLE:: T(:,:),UNT(:,:),MYMAT(:,:)
 !     == HAMIL_SWAP/EXTOT_SWAP ACCUMULATE IT SEPARATELY, ACROSS THE WHOLE ATOM ==
 !     == LOOP, AT FULL (UNWEIGHTED) MAGNITUDE, AND ARE ADDED IN AFTER THE      ==
 !     == *HFWEIGHT RESCALE BELOW -- SEE THAT BLOCK'S COMMENT FOR WHY.          ==
-      TYPE(PERIODICMAT2_TYPE),ALLOCATABLE :: HAMIL_SWAP(:)
+      TYPE(PERIODICMAT2_TYPE),ALLOCATABLE :: HAMIL_SWAP(:),HAMIL_ONSITE(:)
       REAL(8)               :: EXTOT_SWAP
       REAL(8)   ,ALLOCATABLE:: HT_SWAP(:,:,:)
       REAL(8)   ,ALLOCATABLE:: H_SWAP(:,:,:)
@@ -5237,7 +5237,6 @@ PRINT*,'============ ENERGYTEST2_NEW ============================='
         LHFWEIGHT=HYBRIDSETTING(ISP)%LHFWEIGHT
         IF(LHFWEIGHT.LT.0.D0) LHFWEIGHT=HFWEIGHT
         HFSCALE=1.D0
-        IF(HFWEIGHT.GT.0.D0)HFSCALE=LHFWEIGHT/HFWEIGHT
 PRINT*,'LHFW=',LHFWEIGHT,' GHFW=',HFWEIGHT
 !
 !       == FIND ELEMENTS FOR DENSITY MATRIX, HAMILTONIAN AND STRUCTURE CONSTANTS
@@ -5330,8 +5329,8 @@ PRINT*,'LHFW=',LHFWEIGHT,' GHFW=',HFWEIGHT
         ELSE
           CALL LMTO_EXPANDLOCAL('BACK',NDIMD,LMNX,LMNXT,SBAR(INS)%MAT,H,HT)
         END IF
-        HAMIL(INH)%MAT=HAMIL(INH)%MAT+H*HFSCALE
-        EXTOT=EXTOT+EX*HFSCALE
+        HAMIL(INH)%MAT=HAMIL(INH)%MAT+H*LHFWEIGHT
+        EXTOT=EXTOT+EX*LHFWEIGHT
 PRINT*,'TOTAL VALENCE CHARGE ON ATOM=..............',IAT,QSPIN(1)
 PRINT*,'TOTAL SPIN[HBAR/2] ON ATOM=................',IAT,QSPIN(2:NDIMD)
 PRINT*,'EXACT VALENCE EXCHANGE ENERGY FOR ATOM=....',IAT,EX
@@ -5342,15 +5341,14 @@ PRINT*,'EXACT VALENCE EXCHANGE ENERGY FOR ATOM=....',IAT,EX
 !       ========================================================================
         IF(HYBRIDSETTING(ISP)%TCV) THEN
 IF(.TRUE.) THEN
-          CALL LMTO_CVX_ACTONPHI(IAT,HFWEIGHT*HFSCALE,EX)
-          H=0.D0
-          IF(HFSCALE.NE.0.D0) THEN
-            EX=EX/(HFSCALE*HFWEIGHT)
+          IF(LHFWEIGHT.GT.0.D0) THEN
+            CALL LMTO_CVX_ACTONPHI(IAT,LHFWEIGHT,EX)
           ELSE
             EX=0.D0
           END IF
-          EXTOT=EXTOT+EX*HFSCALE
-          EAT=EAT+EX
+          H=0.D0
+          EXTOT=EXTOT+EX
+          IF(LHFWEIGHT.GT.0.D0) EAT=EAT+EX/LHFWEIGHT
 !!$
 !!$          CALL LMTO_EXPANDLOCALWITHCTE('FWRD',IAT,NDIMD,LMNX,LMNXT,D,DT)
 !!$          CALL LMTO_CVX_NEW(ISP,LMNXT,EX,DT(:,:,1),HT(:,:,1))
@@ -5419,7 +5417,7 @@ IF(.TRUE.) THEN
         CALL LMTOAUGMENTATION$SETI4('IAT',IAT)
         CALL LMTO_SIMPLEDC_NEW_NEW(GID,NR,NDIMD,LMNXT,LNXT,LOXT &
      &                    ,POTPAR1(ISP)%TAILED%AEF &
-     &                    ,LRX,AECORE,AETAUCORE,DT,HFSCALE*HFWEIGHT,EX,HT)
+     &                    ,LRX,AECORE,AETAUCORE,DT,LHFWEIGHT,.FALSE.,EX,HT)
         IF(IDCTYPE.GE.0) CALL DFT$SETI4('TYPE',IDFTTYPE)
 !
 !       ======================================================================
@@ -5472,14 +5470,16 @@ IF(.TRUE.) THEN
           CALL DFT$SETI4('TYPE',IDCTYPE)
           CALL LMTO_SIMPLEDC_NEW_NEW(GID,NR,NDIMD,LMNXT,LNXT,LOXT &
      &                    ,POTPAR1(ISP)%TAILED%AEF &
-     &                    ,LRX,AECORE,AETAUCORE,DT,-1.D0 &
+     &                    ,LRX,AECORE,AETAUCORE,DT,-1.D0,LTSCANCORR &
      &                    ,EX_SWAPDISCARD,HT_SWAPDISCARD)
           ALLOCATE(HT_PBEREF(LMNXT,LMNXT,NDIMD))
           CALL DFT$SETI4('TYPE',IDFTTYPE)
+          IF(LTSCANCORR) CALL DFT$SETL4('XCONLY',.FALSE.)
           CALL LMTO_SIMPLEDC_NEW_NEW(GID,NR,NDIMD,LMNXT,LNXT,LOXT &
      &                    ,POTPAR1(ISP)%TAILED%AEF &
-     &                    ,LRX,AECORE,AETAUCORE,DT,1.D0 &
+     &                    ,LRX,AECORE,AETAUCORE,DT,1.D0,.FALSE. &
      &                    ,EX_PBEREF,HT_PBEREF)
+          IF(LTSCANCORR) CALL DFT$SETL4('XCONLY',.TRUE.)
 !
 !         == FOLD (HT_SWAPDISCARD-HT_PBEREF) BACK INTO THE LMNX (NTBO) BASIS, ==
 !         == THEN ACCUMULATE INTO HAMIL_SWAP/EXTOT_SWAP, UNSCALED -- SEE (C)  ==
@@ -5534,8 +5534,8 @@ END IF
         ELSE
           CALL LMTO_EXPANDLOCAL('BACK',NDIMD,LMNX,LMNXT,SBAR(INS)%MAT,H,HT)
         END IF
-        HAMIL(INH)%MAT=HAMIL(INH)%MAT-H*HFSCALE
-        EXTOT=EXTOT-EX*HFSCALE  !HFWEIGT IS MULTIPLIED ON LATER
+        HAMIL(INH)%MAT=HAMIL(INH)%MAT-H*LHFWEIGHT
+        EXTOT=EXTOT-EX*LHFWEIGHT
 PRINT*,'DOUBLE COUNTING CORRECTION ENERGY FOR ATOM=',IAT,-EX
 PRINT*,'EXACT EXCHANGE ENERGY FOR ATOM........... =',IAT,EAT
 PRINT*,'EXCHANGE-XORRECTION FOR ATOM............. =',IAT,EAT-EX
@@ -5584,9 +5584,20 @@ PRINT*,'EXCHANGE-XORRECTION FOR ATOM............. =',IAT,EAT-EX
 !     == OFFSITE EXCHANGE CONTRIBUTION                                        ==
 !     ==========================================================================
       IF(TOFFSITE) THEN
+        ALLOCATE(HAMIL_ONSITE(NND))
+        DO NN=1,NND
+          ALLOCATE(HAMIL_ONSITE(NN)%MAT(HAMIL(NN)%N1,HAMIL(NN)%N2,HAMIL(NN)%N3))
+          HAMIL_ONSITE(NN)%MAT=HAMIL(NN)%MAT
+          HAMIL(NN)%MAT=0.D0
+        ENDDO
         CALL LMTO_OFFSITEXEVAL_NEW(EX)  ! USING NUMERICAL MATRIX ELEMENTS
         PRINT*,'+-+-+-+  OFFSITE EX=',EX
-        EXTOT=EXTOT+EX
+        DO NN=1,NND
+          HAMIL(NN)%MAT=HAMIL_ONSITE(NN)%MAT+HAMIL(NN)%MAT*HFWEIGHT
+          DEALLOCATE(HAMIL_ONSITE(NN)%MAT)
+        ENDDO
+        DEALLOCATE(HAMIL_ONSITE)
+        EXTOT=EXTOT+EX*HFWEIGHT
       END IF
 !
 !     ==========================================================================
@@ -5595,12 +5606,8 @@ PRINT*,'EXCHANGE-XORRECTION FOR ATOM............. =',IAT,EAT-EX
 !      CALL LMTO$SYMMETRIZEHAMIL()
 !
 !     ==========================================================================
-!     == RESCALE WITH HFWEIGHT                                                ==
+!     == RESCALE EHTOT WITH HFWEIGHT (HAMIL & EXTOT ALREADY WEIGHTED)         ==
 !     ==========================================================================
-      DO NN=1,NND
-        HAMIL(NN)%MAT=HAMIL(NN)%MAT*HFWEIGHT
-      ENDDO
-      EXTOT=EXTOT*HFWEIGHT
       EHTOT=EHTOT*HFWEIGHT
 !
 !     ==========================================================================
@@ -6844,7 +6851,7 @@ PRINT*,'ENERGY FROM LMTO INTERFACE ',EXTOT
             WORK2(:)=VGRHO(:,LM,ISPIN)*R(:)**2
             CALL RADIAL$DERIVE(GID,NR,WORK2,WORK1)
             WORK1(2:)=WORK1(2:)/R(2:)**2
-            WORK(1)=WORK(2)  ! AVOID DIVIDE BY ZERO
+            WORK1(1)=WORK1(2)  ! AVOID DIVIDE BY ZERO
 !           == ALTERNATIVES FINISHED
             VRHO(:,LM,ISPIN)=VRHO(:,LM,ISPIN)-WORK1(:)
           ENDDO
@@ -6943,25 +6950,25 @@ PRINT*,'ENERGY FROM LMTO INTERFACE ',EXTOT
       IF(NDIMD.EQ.1) THEN
         RHOT_UP(:)=RHOIN(:,1)*Y0
         TAUT_UP(:)=TAUIN(:,1)*Y0
-        CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,.FALSE.,FXC,VXCLOC_UP,VTAULOC_UP)
+        CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,CUT,.FALSE.,FXC,VXCLOC_UP,VTAULOC_UP)
         VCUT(:)=FXC(:)
         FXC(:)=FXC(:)*CUT(:)
-        VXC(:,1)=VXCLOC_UP(:)*CUT(:)
-        VTAU(:,1)=VTAULOC_UP(:)*CUT(:)
+        VXC(:,1)=VXCLOC_UP(:)
+        VTAU(:,1)=VTAULOC_UP(:)
       ELSE IF(NDIMD.EQ.2) THEN
         RHOT_UP(:)=(RHOIN(:,1)+RHOIN(:,2))*Y0   ! =2*RHO(SPIN UP)
         RHOT_DN(:)=(RHOIN(:,1)-RHOIN(:,2))*Y0   ! =2*RHO(SPIN DOWN)
         TAUT_UP(:)=(TAUIN(:,1)+TAUIN(:,2))*Y0
         TAUT_DN(:)=(TAUIN(:,1)-TAUIN(:,2))*Y0
-        CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,.FALSE.,FXC_UP,VXCLOC_UP,VTAULOC_UP)
-        CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_DN,TAUT_DN,.FALSE.,FXC_DN,VXCLOC_DN,VTAULOC_DN)
+        CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,CUT,.FALSE.,FXC_UP,VXCLOC_UP,VTAULOC_UP)
+        CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_DN,TAUT_DN,CUT,.FALSE.,FXC_DN,VXCLOC_DN,VTAULOC_DN)
         FXC(:)=0.5D0*(FXC_UP(:)+FXC_DN(:))
         VCUT(:)=FXC(:)
         FXC(:)=FXC(:)*CUT(:)
-        VXC(:,1)=0.5D0*(VXCLOC_UP(:)+VXCLOC_DN(:))*CUT(:)
-        VXC(:,2)=0.5D0*(VXCLOC_UP(:)-VXCLOC_DN(:))*CUT(:)
-        VTAU(:,1)=0.5D0*(VTAULOC_UP(:)+VTAULOC_DN(:))*CUT(:)
-        VTAU(:,2)=0.5D0*(VTAULOC_UP(:)-VTAULOC_DN(:))*CUT(:)
+        VXC(:,1)=0.5D0*(VXCLOC_UP(:)+VXCLOC_DN(:))
+        VXC(:,2)=0.5D0*(VXCLOC_UP(:)-VXCLOC_DN(:))
+        VTAU(:,1)=0.5D0*(VTAULOC_UP(:)+VTAULOC_DN(:))
+        VTAU(:,2)=0.5D0*(VTAULOC_UP(:)-VTAULOC_DN(:))
       ELSE
         CALL ERROR$MSG('NDIMD=4 (NONCOLLINEAR) IS NOT SUPPORTED FOR TSCAN')
         CALL ERROR$I4VAL('NDIMD',NDIMD)
@@ -7159,7 +7166,7 @@ IF(IAT.NE.1) RETURN
         DENMAT_BIG(:LMNX_S,:LMNX_S,:,IAT)=DENMAT_TOT
         CALL LMTOAUGMENTATION$SETC8A('DENMAT',LMNXX*LMNXX*NDIMD*NAT,DENMAT_BIG)
         CALL LMTO_SIMPLEDC_NEW_NEW(GID,NR,NDIMD,LMNX,LNX,LOX,CHI,LRX &
-     &                          ,AECORE,AETAUCORE,DENMAT_LOC,HFSCALE1,ETOT,DH_LOC)
+     &                          ,AECORE,AETAUCORE,DENMAT_LOC,HFSCALE1,.FALSE.,ETOT,DH_LOC)
         CALL LMTOAUGMENTATION$GETC8A('DH',LMNXX*LMNXX*NDIMD*NAT,DH_BIG)
         DH_TOT=DH_BIG(:LMNX_S,:LMNX_S,:,IAT)
         ETOTARR(I)=ETOT
@@ -7194,8 +7201,8 @@ IF(IAT.NE.1) RETURN
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
       SUBROUTINE LMTO_SIMPLEDC_NEW_NEW(GID,NR,NDIMD,LMNX,LNX,LOX,CHI,LRX &
-     &                                ,AECORE,AETAUCORE,DENMAT,HFSCALE,ETOT,HAM)
-      USE LMTO_MODULE, ONLY : LNSPH,LTSCANCORR
+     &                                ,AECORE,AETAUCORE,DENMAT,HFSCALE,TCORR_DC,ETOT,HAM)
+      USE LMTO_MODULE, ONLY : LNSPH
 !     **************************************************************************
 !     **  DOUBLE COUNTING CORRECTION FOR THE HYBRID FUNCTIONAL                **
 !     **                                                                      **
@@ -7230,6 +7237,7 @@ IF(IAT.NE.1) RETURN
       REAL(8)     ,INTENT(IN) :: AETAUCORE(NR) ! TABULATED CORE KIN.-EN. DENSITY (RAW COEF.)
       REAL(8)     ,INTENT(IN) :: DENMAT(LMNX,LMNX,NDIMD) ! DENSITY MATRIX
       REAL(8)     ,INTENT(IN) :: HFSCALE
+      LOGICAL(4)  ,INTENT(IN) :: TCORR_DC
       REAL(8)     ,INTENT(OUT):: ETOT       ! DOUBLE COUNTINNG ENERGY
       REAL(8)     ,INTENT(OUT):: HAM(LMNX,LMNX,NDIMD)  ! DETOT/D(RHO^*)        
       COMPLEX(8)  ,PARAMETER  :: CI=(0.D0,1.D0)
@@ -7394,7 +7402,7 @@ IF(IAT.NE.1) RETURN
           TAU_NSPH(:,:,:)=0.D0
           TAU_NSPH(:,1:(LXTAUR+1)**2,:)=TAU_ALL(:,:,:)
           CALL LMTO_RADXCTAU_NSPH_WITHCUT(GID,NR,LXCOM,NDIMD,RHO_NSPH,TAU_NSPH &
-     &                                    ,CUT,LTSCANCORR,ETOT,VXC_NSPH,VTAU_NSPH,VCUT_TAU)
+     &                                    ,CUT,TCORR_DC,ETOT,VXC_NSPH,VTAU_NSPH,VCUT_TAU)
           POT_ALL(:,:,:)=0.D0
           POT_ALL(:,:,:)=VXC_NSPH(:,1:LMRX,:)
           VCUT(:)=VCUT_TAU(:)
@@ -7407,7 +7415,7 @@ IF(IAT.NE.1) RETURN
 !         == NOW ON THE VALENCE RHO_ALL/TAU_ALL LM=1 SLICE.                   ==
           ALLOCATE(VXC_SPH(NR,NDIMD),VTAU_SPH(NR,NDIMD))
           CALL LMTO_RADXCTAU_WITHCUT(GID,NR,NDIMD,RHO_ALL(:,1,:),TAU_ALL(:,1,:) &
-     &                               ,LTSCANCORR,CUT,ETOT,VXC_SPH,VTAU_SPH,VCUT)
+     &                               ,TCORR_DC,CUT,ETOT,VXC_SPH,VTAU_SPH,VCUT)
           POT_ALL(:,:,:)=0.D0
           POT_ALL(:,1,:)=VXC_SPH(:,:)
           VTAU_ALL(:,:,:)=0.D0
@@ -7430,7 +7438,7 @@ IF(IAT.NE.1) RETURN
 !       == REGARDLESS OF THE CALLER'S OWN NDIMD. SUBTRACTED ONLY FROM THE      ==
 !       == T-CHANNEL OF VTAU_ALL (NO Z-CHANNEL CORE CORRECTION), MATCHING     ==
 !       == HOW RHO_ALL(:,1,2) (Z-CHANNEL DENSITY) NEVER GETS AECORE ADDED.    ==
-        CALL LMTO_RADXCTAU_WITHCUT(GID,NR,1,AECORE,TAUCORE,LTSCANCORR,CUT,SVAR &
+        CALL LMTO_RADXCTAU_WITHCUT(GID,NR,1,AECORE,TAUCORE,TCORR_DC,CUT,SVAR &
      &                            ,VXC_TAU_CORE,VTAU_CORE,VCUT_TAU_CORE)
         ETOT=ETOT-SVAR
         VCUT(:)=VCUT(:)-VCUT_TAU_CORE(:)
@@ -8751,7 +8759,7 @@ END IF
             WORK2(:)=VGRHO(:,LM,ISPIN)*R(:)**2
             CALL RADIAL$DERIVE(GID,NR,WORK2,WORK1)
             WORK1(2:)=WORK1(2:)/R(2:)**2
-            WORK(1)=WORK(2)  ! AVOID DIVIDE BY ZERO
+            WORK1(1)=WORK1(2)  ! AVOID DIVIDE BY ZERO
 !           == ALTERNATIVES FINISHED
             VRHO(:,LM,ISPIN)=VRHO(:,LM,ISPIN)-WORK1(:)
           ENDDO
