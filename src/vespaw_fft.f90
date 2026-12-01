@@ -1554,6 +1554,41 @@ END MODULE PLANEWAVE_MODULE
       END
 !
 !     .....................................................PHFAC........
+      SUBROUTINE PLANEWAVE$SF_GETMETA(NGL,GBAS,KVEC,NR1,NR2,NR3,IGVEC)
+!     ******************************************************************
+!     **  THREAD-SAFE READ-ONLY SNAPSHOT OF STRUCTURE-FACTOR METADATA **
+!     ******************************************************************
+      USE MPE_MODULE
+      USE PLANEWAVE_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)  :: NGL
+      REAL(8)   ,INTENT(OUT) :: GBAS(3,3),KVEC(3)
+      INTEGER(4),INTENT(OUT) :: NR1,NR2,NR3,IGVEC(3,NGL)
+      INTEGER(4)             :: NTASKS,THISTASK,NGH
+!     ******************************************************************
+      CALL MPE$QUERY(THIS%CID,NTASKS,THISTASK)
+      GBAS=THIS%GBAS
+      KVEC=THIS%KVEC
+      NR1=THIS%NR1
+      NR2=THIS%NR2
+      NR3=THIS%NR3
+      IF(.NOT.THIS%TSUPER) THEN
+        IF(NGL.NE.THIS%NGLARR(THISTASK)) THEN
+          CALL ERROR$MSG('INCONSISTENT SIZE')
+          CALL ERROR$STOP('PLANEWAVE$SF_GETMETA')
+        END IF
+        IGVEC(:,:)=THIS%IGVEC(:,1:NGL)
+      ELSE
+        NGH=THIS%NGHARR(THISTASK)
+        IF(NGL.NE.NGH) THEN
+          CALL ERROR$MSG('INCONSISTENT SIZE')
+          CALL ERROR$STOP('PLANEWAVE$SF_GETMETA')
+        END IF
+        IGVEC(:,:)=THIS%IGVECH(:,1:NGL)
+      END IF
+      RETURN
+      END SUBROUTINE PLANEWAVE$SF_GETMETA
+
       SUBROUTINE PLANEWAVE$STRUCTUREFACTOR(R,NGL,EIGR)
 !     ******************************************************************
 !     **                                                              **
@@ -1614,21 +1649,13 @@ END MODULE PLANEWAVE_MODULE
       INTEGER(4),INTENT(IN) :: NG        ! #(LOCAL PLANE WAVES)
       INTEGER(4),INTENT(IN) :: IGVEC(3,NG)
       COMPLEX(8),INTENT(OUT):: EIGR(NG)  ! E**(-I*G*R)
-      INTEGER(4)            :: NRMAX
-      COMPLEX(8),POINTER,SAVE :: DCWORK(:,:)
+      COMPLEX(8)            :: DCWORK(-MAX(NR1,NR2,NR3):MAX(NR1,NR2,NR3),3)
       COMPLEX(8)            :: CFACP,CSVARP,CFACM,CSVARM
       REAL(8)               :: GR1,GR2,GR3
       REAL(8)               :: RK1,RK2,RK3
       INTEGER(4)            :: I,J,K,IG 
       REAL(8)               :: KARTK(3)
-      INTEGER(4),SAVE       :: NRMAXSAVE=-1
 !     ******************************************************************
-      NRMAX=MAX(NR1,NR2,NR3)
-      IF(NRMAXSAVE.LT.NRMAX) THEN
-        IF(NRMAXSAVE.NE.-1)DEALLOCATE(DCWORK)
-        ALLOCATE(DCWORK(-NRMAX:NRMAX,3))
-        NRMAXSAVE=NRMAX
-      END IF
       KARTK=MATMUL(GBAS,KVEC)
 !
 !     ==================================================================

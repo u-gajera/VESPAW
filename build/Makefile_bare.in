@@ -809,6 +809,7 @@ endif
  AUTOPILOT_MODULE.mod : ${OBJDIR}/vespaw_assist.o
  ## file:src/vespaw_atomlib.f90
  ${OBJDIR}/vespaw_atomlib.o : PERIODICTABLE_MODULE.mod
+ RADIALFOCK_MODULE.mod : ${OBJDIR}/vespaw_atomlib.o
  ## file:src/vespaw_atoms.f90
  ${OBJDIR}/vespaw_atoms.o : MPE_MODULE.mod
  ${OBJDIR}/vespaw_atoms.o : RESTART_INTERFACE.mod
@@ -906,11 +907,13 @@ endif
  ${OBJDIR}/vespaw_forcefield.o : STRINGS_MODULE.mod
  ${OBJDIR}/vespaw_forcefield.o : LINKEDLIST_MODULE.mod
  ${OBJDIR}/vespaw_forcefield.o : CLASSICAL_MODULE.mod
+ ${OBJDIR}/vespaw_forcefield.o : PERIODICTABLE_MODULE.mod
  FORCEFIELD_MODULE.mod : ${OBJDIR}/vespaw_forcefield.o
  ## file:src/vespaw_generalpurpose.f90
  SORT_MODULE.mod : ${OBJDIR}/vespaw_generalpurpose.o
  ## file:src/vespaw_graphics.f90
  ${OBJDIR}/vespaw_graphics.o : MPE_MODULE.mod
+ ${OBJDIR}/vespaw_graphics.o : STRINGS_MODULE.mod
  GRAPHICS_MODULE.mod : ${OBJDIR}/vespaw_graphics.o
  ## file:src/vespaw_ionew.f90
  ${OBJDIR}/vespaw_ionew.o : RESTART_INTERFACE.mod
@@ -925,6 +928,7 @@ endif
  ${OBJDIR}/vespaw_ioroutines.o : MPE_MODULE.mod
  ${OBJDIR}/vespaw_ioroutines.o : PERIODICTABLE_MODULE.mod
  ${OBJDIR}/vespaw_ioroutines.o : FORCEFIELD_MODULE.mod
+ ${OBJDIR}/vespaw_ioroutines.o : CONSTANTS_MODULE.mod
  IO_MODULE.mod : ${OBJDIR}/vespaw_ioroutines.o
  ## file:src/vespaw_iotra.f90
  TRAJECTORYIO_MODULE.mod : ${OBJDIR}/vespaw_iotra.o
@@ -932,6 +936,12 @@ endif
  ${OBJDIR}/vespaw_isolate.o : MPE_MODULE.mod
  ISOLATE_MODULE.mod : ${OBJDIR}/vespaw_isolate.o
  ## file:src/vespaw_kpoints.f90
+ ${OBJDIR}/vespaw_kpoints.o : MPE_MODULE.mod
+ ## file:src/vespaw_driver.f90
+ ${OBJDIR}/vespaw_driver.o : CLOCK_MODULE.mod
+ ${OBJDIR}/vespaw_driver.o : MPE_MODULE.mod
+ ## file:src/vespaw_version.f90
+ ${OBJDIR}/vespaw_version.o : STRINGS_MODULE.mod
  ## file:src/vespaw_ci.f90
  CI_MODULE.mod : ${OBJDIR}/vespaw_ci.o
  ## file:src/vespaw_gpu.f90
@@ -992,7 +1002,13 @@ endif
  ## file:src/vespaw_potential.f90
  ${OBJDIR}/vespaw_potential.o : MPE_MODULE.mod
  ${OBJDIR}/vespaw_potential.o : PERIODICTABLE_MODULE.mod
+ ${OBJDIR}/vespaw_potential.o : DEORB_ALPHA_MODULE.mod
+ ${OBJDIR}/vespaw_potential.o : SCAN_C_MODULE.mod
+ ${OBJDIR}/vespaw_potential.o : SCAN_X_MODULE.mod
  POTENTIAL_MODULE.mod : ${OBJDIR}/vespaw_potential.o
+ ## file:src/vespaw_protreport.f90
+ ${OBJDIR}/vespaw_protreport.o : PERIODICTABLE_MODULE.mod
+ PROTREPORT_MODULE.mod : ${OBJDIR}/vespaw_protreport.o
  ## file:src/vespaw_qmmm.f90
  ${OBJDIR}/vespaw_qmmm.o : PERIODICTABLE_MODULE.mod
  ${OBJDIR}/vespaw_qmmm.o : RESTART_INTERFACE.mod
@@ -1017,6 +1033,9 @@ endif
  ${OBJDIR}/vespaw_setups.o : LMTO_MODULE.mod
  ${OBJDIR}/vespaw_setups.o : LINKEDLIST_MODULE.mod
  ${OBJDIR}/vespaw_setups.o : VERSION_MODULE.mod
+ ${OBJDIR}/vespaw_setups.o : CONSTANTS_MODULE.mod
+ ${OBJDIR}/vespaw_setups.o : RADIALFOCK_MODULE.mod
+ ${OBJDIR}/vespaw_setups.o : STRINGS_MODULE.mod
  SETUP_MODULE.mod : ${OBJDIR}/vespaw_setups.o
  ## file:src/vespaw_softcore.f90
  CORE_MODULE.mod : ${OBJDIR}/vespaw_softcore.o
@@ -1036,6 +1055,7 @@ endif
  THERMOSTAT_MODULE.mod : ${OBJDIR}/vespaw_thermostat.o
  ## file:src/vespaw_timing.f90
  ${OBJDIR}/vespaw_timing.o : MPE_MODULE.mod
+ ${OBJDIR}/vespaw_timing.o : CLOCK_MODULE.mod
  TIMING_MODULE.mod : ${OBJDIR}/vespaw_timing.o
  ## file:src/vespaw_trace.f90
  ${OBJDIR}/vespaw_trace.o : STRINGS_MODULE.mod
@@ -1064,6 +1084,7 @@ endif
  ${OBJDIR}/vespaw_waves1.o : LINKEDLIST_MODULE.mod
  ${OBJDIR}/vespaw_waves1.o : MPE_MODULE.mod
  ${OBJDIR}/vespaw_waves1.o : VESPAW_GPU_MODULE.mod
+ ${OBJDIR}/vespaw_waves1.o : PERIODICTABLE_MODULE.mod
  WAVES_MODULE.mod : ${OBJDIR}/vespaw_waves1.o
  ## file:src/vespaw_waves2.f90
  ${OBJDIR}/vespaw_waves2.o : MPE_MODULE.mod
@@ -1172,6 +1193,9 @@ endif
  ## file:tools/Wave/vespaw_lmto.f90
 ##  ${OBJDIR}/vespaw_lmto.o : ATOMS_MODULE.mod
 ${OBJDIR}/vespaw_lmto.o : PERIODICTABLE_MODULE.mod
+${OBJDIR}/vespaw_lmto.o : WAVES_MODULE.mod
+${OBJDIR}/vespaw_lmto.o : MPE_MODULE.mod
+${OBJDIR}/vespaw_lmto.o : STRINGS_MODULE.mod
 LMTO_MODULE.mod : ${OBJDIR}/vespaw_lmto.o
  ## file:tools/Wave/vespaw_dmft.f90
 DMFT_MODULE.mod : ${OBJDIR}/vespaw_dmft.o

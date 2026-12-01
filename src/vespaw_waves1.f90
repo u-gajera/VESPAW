@@ -4681,6 +4681,8 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       INTEGER(4)             :: LMNX
       INTEGER(4)             :: LMRX
       INTEGER(4)             :: NTASKS,THISTASK
+      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC
+      REAL(8)                :: SVAR_CG
       COMPLEX(8),ALLOCATABLE :: DENMAT1(:,:)
 !     ******************************************************************
                               CALL TRACE$PUSH('WAVES$MOMENTS')
@@ -4695,19 +4697,37 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
 !     ==================================================================
 !     == DENMAT IS IDENTICAL AND COMPLETE ON EACH PROCESS OF A MONOMER
       CALL MPE$QUERY('MONOMER',NTASKS,THISTASK)
-      QLM(:,:)=0.D0
-      DO IAT=THISTASK,NAT,NTASKS   ! DISTRIBUTE WORK ACCROSS TASKS
-        ISP=MAP%ISP(IAT)
+      LMRXX_LOC=1
+      DO ISP=1,MAP%NSP
         CALL SETUP$ISELECT(ISP)
-        LMNX=MAP%LMNX(ISP)
-        CALL SETUP$GETI4('LMRX',LMRX) !FORMER CALL SETUP$LMRX(ISP,LMRX)
+        CALL SETUP$GETI4('LMRX',LMRX_OF_SP(ISP))
         CALL SETUP$ISELECT(0)
+        IF(LMRX_OF_SP(ISP).GT.LMRXX_LOC) LMRXX_LOC=LMRX_OF_SP(ISP)
+      END DO
+      CALL CLEBSCH(1,1,LMRXX_LOC,SVAR_CG)
+      QLM(:,:)=0.D0
+      IF(THISTASK.LE.NAT) THEN
+        IAT=THISTASK
+        ISP=MAP%ISP(IAT)
+        LMNX=MAP%LMNX(ISP)
+        LMRX=LMRX_OF_SP(ISP)
         ALLOCATE(DENMAT1(LMNX,LMNX))
         DENMAT1(:,:)=DENMAT(1:LMNX,1:LMNX,1,IAT)
-!       ==  SETUP MUST BE UNSELECTED BEFORE CALLING AUGMENTATION$MOMENTS
+        CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT1,LMRX,QLM(1,IAT))
+        DEALLOCATE(DENMAT1)
+      END IF
+!$omp parallel do schedule(dynamic) default(shared) &
+!$omp private(IAT,ISP,LMNX,LMRX,DENMAT1) if(THISTASK+NTASKS.LE.NAT)
+      DO IAT=THISTASK+NTASKS,NAT,NTASKS   ! DISTRIBUTE WORK ACCROSS TASKS
+        ISP=MAP%ISP(IAT)
+        LMNX=MAP%LMNX(ISP)
+        LMRX=LMRX_OF_SP(ISP)
+        ALLOCATE(DENMAT1(LMNX,LMNX))
+        DENMAT1(:,:)=DENMAT(1:LMNX,1:LMNX,1,IAT)
         CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT1,LMRX,QLM(1,IAT))
         DEALLOCATE(DENMAT1)
       ENDDO
+!$omp end parallel do
       CALL MPE$COMBINE('MONOMER','+',QLM)
                               CALL TIMING$CLOCKOFF('W:MOMENTS')
                               CALL TRACE$POP
@@ -4956,6 +4976,9 @@ RETURN
       INTEGER(4)             :: IATMAXDH1
       REAL(8)                :: MAXDENMAT1,SVARMAX2
       INTEGER(4)             :: IATMAXDENMAT1
+      LOGICAL(4)             :: TTSCANDELOC
+      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC
+      REAL(8)                :: SVAR_CG
 !     ******************************************************************
       IF(.NOT.TSPHEREDIAGCHECKED) THEN
         CALL GET_ENVIRONMENT_VARIABLE('VESPAW_SCAN0R_SWAP_DIAG',CENVSPHEREDIAG)
@@ -4984,13 +5007,21 @@ RETURN
       DH(:,:,:,:)=(0.D0,0.D0)
       DO(:,:,:,:)=0.D0
       CALL MPE$QUERY('MONOMER',NTASKS,THISTASK)
-      POTB=0
-      DO IAT=THISTASK,NAT,NTASKS   ! DISTRIBUTE WORK ACCROSS TASKS
+      POTB=0.D0
+      CALL POTENTIAL$GETL4('TSCANDELOC',TTSCANDELOC)
+      LMRXX_LOC=1
+      DO ISP=1,MAP%NSP
+        CALL SETUP$ISELECT(ISP)
+        CALL SETUP$GETI4('LMRX',LMRX_OF_SP(ISP))
+        CALL SETUP$UNSELECT()
+        IF(LMRX_OF_SP(ISP).GT.LMRXX_LOC) LMRXX_LOC=LMRX_OF_SP(ISP)
+      END DO
+      CALL CLEBSCH(1,1,LMRXX_LOC,SVAR_CG)
+      IF(THISTASK.LE.NAT) THEN
+        IAT=THISTASK
         ISP=MAP%ISP(IAT)
         LMNX=MAP%LMNX(ISP)
-        CALL SETUP$ISELECT(ISP)
-        CALL SETUP$GETI4('LMRX',LMRX) !FORMER CALL SETUP$LMRX(ISP,LMRX)
-        CALL SETUP$UNSELECT()
+        LMRX=LMRX_OF_SP(ISP)
         ALLOCATE(DENMAT1(LMNX,LMNX,NDIMD))
         ALLOCATE(EDENMAT1(LMNX,LMNX,NDIMD))
         DENMAT1(:,:,:)=DENMAT(1:LMNX,1:LMNX,:,IAT)
@@ -5017,11 +5048,65 @@ RETURN
             IATMAXDH1=IAT
           END IF
         END IF
-        DEALLOCATE(DH1)
-        DEALLOCATE(DOV1)
-        DEALLOCATE(DENMAT1)
-        DEALLOCATE(EDENMAT1)
-      END DO
+        DEALLOCATE(DH1,DOV1,DENMAT1,EDENMAT1)
+      END IF
+      IF(.NOT.TTSCANDELOC.AND..NOT.TSPHEREDIAG.AND.(THISTASK+NTASKS.LE.NAT)) THEN
+        CALL AUGMENTATION_XC_NSPH_PREINIT(MAXVAL(LMRX_OF_SP))
+!$omp parallel do schedule(dynamic) default(shared) &
+!$omp private(IAT,ISP,LMNX,LMRX,DENMAT1,EDENMAT1,DH1,DOV1,POTB1) &
+!$omp reduction(+:POTB)
+        DO IAT=THISTASK+NTASKS,NAT,NTASKS
+          ISP=MAP%ISP(IAT)
+          LMNX=MAP%LMNX(ISP)
+          LMRX=LMRX_OF_SP(ISP)
+          ALLOCATE(DENMAT1(LMNX,LMNX,NDIMD))
+          ALLOCATE(EDENMAT1(LMNX,LMNX,NDIMD))
+          DENMAT1(:,:,:)=DENMAT(1:LMNX,1:LMNX,:,IAT)
+          EDENMAT1(:,:,:)=EDENMAT(1:LMNX,1:LMNX,:,IAT)
+          ALLOCATE(DH1(LMNX,LMNX,NDIMD))
+          ALLOCATE(DOV1(LMNX,LMNX,NDIMD))
+          CALL AUGMENTATION$SPHERE(ISP,IAT,LMNX,NDIMD,DENMAT1,EDENMAT1 &
+     &                 ,LMRX,VQLM(1,IAT),RHOB,POTB1,DH1,DOV1)
+          POTB=POTB+POTB1
+          DH(1:LMNX,1:LMNX,:,IAT)=DH1(:,:,:)
+          DO(1:LMNX,1:LMNX,:,IAT)=DOV1(:,:,:)
+          DEALLOCATE(DH1,DOV1,DENMAT1,EDENMAT1)
+        END DO
+!$omp end parallel do
+      ELSE IF(THISTASK+NTASKS.LE.NAT) THEN
+        DO IAT=THISTASK+NTASKS,NAT,NTASKS
+          ISP=MAP%ISP(IAT)
+          LMNX=MAP%LMNX(ISP)
+          LMRX=LMRX_OF_SP(ISP)
+          ALLOCATE(DENMAT1(LMNX,LMNX,NDIMD))
+          ALLOCATE(EDENMAT1(LMNX,LMNX,NDIMD))
+          DENMAT1(:,:,:)=DENMAT(1:LMNX,1:LMNX,:,IAT)
+          EDENMAT1(:,:,:)=EDENMAT(1:LMNX,1:LMNX,:,IAT)
+          IF(TSPHEREDIAG) THEN
+            SVARMAX2=MAXVAL(ABS(DENMAT1))
+            IF(SVARMAX2.GT.MAXDENMAT1) THEN
+              MAXDENMAT1=SVARMAX2
+              IATMAXDENMAT1=IAT
+            END IF
+          END IF
+          ALLOCATE(DH1(LMNX,LMNX,NDIMD))
+          ALLOCATE(DOV1(LMNX,LMNX,NDIMD))
+          CALL AUGMENTATION$SPHERE(ISP,IAT,LMNX,NDIMD,DENMAT1,EDENMAT1 &
+     &                 ,LMRX,VQLM(1,IAT),RHOB,POTB1,DH1,DOV1)
+          POTB=POTB+POTB1
+          DH(1:LMNX,1:LMNX,:,IAT)=DH1(:,:,:)
+          DO(1:LMNX,1:LMNX,:,IAT)=DOV1(:,:,:)
+          IF(TSPHEREDIAG) THEN
+            DHNORM=DHNORM+SUM(ABS(DH1)**2)
+            SVARMAX1=MAXVAL(ABS(DH1))
+            IF(SVARMAX1.GT.MAXDH1) THEN
+              MAXDH1=SVARMAX1
+              IATMAXDH1=IAT
+            END IF
+          END IF
+          DEALLOCATE(DH1,DOV1,DENMAT1,EDENMAT1)
+        END DO
+      END IF
       IF(TSPHEREDIAG) THEN
         PRINT*,'SCAN0R SWAP DIAG WAVES$SPHERE: ||DH_SPHERE||=',SQRT(DHNORM) &
      &        ,' MAX|DH_SPHERE|=',MAXDH1,' AT IAT=',IATMAXDH1
@@ -5375,7 +5460,7 @@ RETURN
       INTEGER(4)             :: IB,NGAMMAHPSI
       REAL(8)   ,ALLOCATABLE :: XKHYB(:,:)
       COMPLEX(8),ALLOCATABLE :: HPROJHYB(:,:,:)
-      LOGICAL(4)             :: TFOCK
+      LOGICAL(4)             :: TFOCK,TDEBUG
 !     **************************************************************************
                               CALL TRACE$PUSH('WAVES$HPSI')
                               CALL TIMING$CLOCKON('W:HPSI')
@@ -5597,23 +5682,52 @@ END IF
       COMPLEX(8)    ,INTENT(IN) :: DH(LMNXX,LMNXX,NDIMD,NAT)
       COMPLEX(8)    ,INTENT(IN) :: PROJ(NDIM,NBH,NPRO)
       COMPLEX(8)    ,INTENT(OUT):: HPROJ(NDIM,NBH,NPRO)
-      INTEGER(4)                :: IPRO,IAT,ISP,LMNX
+      INTEGER(4)                :: IPRO,IAT,ISP,LMNX,LMN1,LMN2
+      INTEGER(4)                :: IPRO_AT(NAT)
+      COMPLEX(8)                :: CSV
 !     **************************************************************************
+      IF(NAT.LE.0.OR.NBH.LE.0.OR.NPRO.LE.0) THEN
+        HPROJ(:,:,:)=(0.D0,0.D0)
+        RETURN
+      END IF
       IPRO=1
       DO IAT=1,NAT
+        IPRO_AT(IAT)=IPRO
         ISP=MAP%ISP(IAT)
-        LMNX=MAP%LMNX(ISP)
-        IF(NDIM.EQ.1) THEN
-          CALL WAVES_HPROJ_STRIDED(1,1,NBH,LMNX,LMNXX &
-     &        ,DH(:,:,ISPIN:ISPIN,IAT) &
-     &        ,PROJ(:,:,IPRO:IPRO+LMNX-1),HPROJ(:,:,IPRO:IPRO+LMNX-1))
-        ELSE
+        IPRO=IPRO+MAP%LMNX(ISP)
+      ENDDO
+      IF(NDIM.EQ.1) THEN
+!$omp parallel do schedule(static) default(shared) &
+!$omp private(IAT,ISP,LMNX,IPRO,LMN1,LMN2,CSV) if(NAT.GT.1)
+        DO IAT=1,NAT
+          ISP=MAP%ISP(IAT)
+          LMNX=MAP%LMNX(ISP)
+          IPRO=IPRO_AT(IAT)
+          DO LMN2=1,LMNX
+            HPROJ(1,1:NBH,IPRO+LMN2-1)=(0.D0,0.D0)
+            DO LMN1=1,LMNX
+              CSV=DH(LMN2,LMN1,ISPIN,IAT)
+              IF(CSV.NE.(0.D0,0.D0)) THEN
+                HPROJ(1,1:NBH,IPRO+LMN2-1)=HPROJ(1,1:NBH,IPRO+LMN2-1) &
+     &                                    +CSV*PROJ(1,1:NBH,IPRO+LMN1-1)
+              END IF
+            ENDDO
+          ENDDO
+        ENDDO
+!$omp end parallel do
+      ELSE
+!$omp parallel do schedule(static) default(shared) &
+!$omp private(IAT,ISP,LMNX,IPRO) if(NAT.GT.1)
+        DO IAT=1,NAT
+          ISP=MAP%ISP(IAT)
+          LMNX=MAP%LMNX(ISP)
+          IPRO=IPRO_AT(IAT)
           CALL WAVES_HPROJ_STRIDED(NDIM,NDIMD,NBH,LMNX,LMNXX &
      &        ,DH(:,:,:,IAT) &
      &        ,PROJ(:,:,IPRO:IPRO+LMNX-1),HPROJ(:,:,IPRO:IPRO+LMNX-1))
-        END IF
-        IPRO=IPRO+LMNX
-      ENDDO
+        ENDDO
+!$omp end parallel do
+      END IF
       RETURN
       END
 !

@@ -590,11 +590,13 @@ END IF
        COMPLEX(8)    ,INTENT(IN) :: PROJ(NDIM,NBH,NPRO)
        COMPLEX(8)    ,INTENT(OUT):: OPROJ(NDIM,NBH,NPRO)
        INTEGER(4)                :: NSP,NAT,LNXX,LMNXX,ISP,IAT,IPRO
-       INTEGER(4)                :: LNX,LMNX
-       REAL(8)   ,ALLOCATABLE    :: DO_TMP(:)
-       COMPLEX(8),ALLOCATABLE    :: ZDO_ALL(:,:,:)
+       INTEGER(4)                :: LNX,LMNX,LMN1,LMN2
+       INTEGER(4)                :: IPRO_AT(MAP%NAT)
+       REAL(8)                   :: RVAL
+       REAL(8)   ,ALLOCATABLE    :: DO_TMP(:),RDO_ALL(:,:,:)
+       COMPLEX(8),ALLOCATABLE    :: ZDO_TMP(:,:)
 !      *****************************************************************
-       IF(NPRO.LE.0.OR.NBH.LE.0) THEN
+       IF(NPRO.LE.0.OR.NBH.LE.0.OR.MAP%NAT.LE.0) THEN
          OPROJ(:,:,:)=(0.D0,0.D0)
          RETURN
        END IF
@@ -603,7 +605,7 @@ END IF
        LNXX=MAP%LNXX
        LMNXX=MAXVAL(MAP%LMNX(1:NSP))
        ALLOCATE(DO_TMP(LNXX*LNXX))
-       ALLOCATE(ZDO_ALL(LMNXX,LMNXX,NSP))
+       ALLOCATE(RDO_ALL(LMNXX,LMNXX,NSP),ZDO_TMP(LMNXX,LMNXX))
        DO ISP=1,NSP
          LNX=MAP%LNX(ISP)
          LMNX=MAP%LMNX(ISP)
@@ -611,21 +613,37 @@ END IF
          CALL SETUP$GETR8A('DO',LNX*LNX,DO_TMP(1:LNX*LNX))
          CALL SETUP$UNSELECT()
          CALL WAVES_OPROJ_EXPAND(LNX,MAP%LOX(1:LNX,ISP),DO_TMP(1:LNX*LNX) &
-     &                          ,LMNXX,LMNX,ZDO_ALL(:,:,ISP))
+     &                          ,LMNXX,LMNX,ZDO_TMP)
+         RDO_ALL(:,:,ISP)=REAL(ZDO_TMP(:,:),KIND=8)
        ENDDO
+       DEALLOCATE(ZDO_TMP)
        IPRO=1
+       DO IAT=1,NAT
+         IPRO_AT(IAT)=IPRO
+         ISP=MAP%ISP(IAT)
+         IPRO=IPRO+MAP%LMNX(ISP)
+       ENDDO
+!$omp parallel do schedule(static) default(shared) &
+!$omp private(IAT,ISP,LMNX,IPRO,LMN1,LMN2,RVAL) if(NAT.GT.1)
        DO IAT=1,NAT
          ISP=MAP%ISP(IAT)
          LMNX=MAP%LMNX(ISP)
+         IPRO=IPRO_AT(IAT)
          IF(LMNX.GT.0) THEN
-           CALL ZGEMM('N','N',NDIM*NBH,LMNX,LMNX,(1.D0,0.D0) &
-     &               ,PROJ(:,:,IPRO:IPRO+LMNX-1),NDIM*NBH &
-     &               ,ZDO_ALL(:,:,ISP),LMNXX,(0.D0,0.D0) &
-     &               ,OPROJ(:,:,IPRO:IPRO+LMNX-1),NDIM*NBH)
-           IPRO=IPRO+LMNX
+           DO LMN2=1,LMNX
+             OPROJ(:,1:NBH,IPRO+LMN2-1)=(0.D0,0.D0)
+             DO LMN1=1,LMNX
+               RVAL=RDO_ALL(LMN1,LMN2,ISP)
+               IF(RVAL.NE.0.D0) THEN
+                 OPROJ(:,1:NBH,IPRO+LMN2-1)=OPROJ(:,1:NBH,IPRO+LMN2-1) &
+     &                                     +RVAL*PROJ(:,1:NBH,IPRO+LMN1-1)
+               END IF
+             ENDDO
+           ENDDO
          END IF
        ENDDO
-       DEALLOCATE(ZDO_ALL)
+!$omp end parallel do
+       DEALLOCATE(RDO_ALL)
        DEALLOCATE(DO_TMP)
        RETURN
        END

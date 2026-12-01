@@ -103,6 +103,12 @@
 !     ==========================================================================
       EPAIR0=0.D0
       STRESS=0.D0
+      CALL CLEBSCH(1,1,(2*LRXX+2)**2,SVAR)
+!$omp parallel do schedule(dynamic) default(shared) &
+!$omp private(IAT1,ISP1,IAT2,ISP2,DX,DY,DZ,MIN1,MAX1,MIN2,MAX2,MIN3,MAX3) &
+!$omp private(I1,I2,I3,T1,T2,T3,DR,DIS2,DIS,HS,HB,FORCE1,VQLM1,VQLM2) &
+!$omp private(EPAIR1,LM,I,J) &
+!$omp reduction(+:EPAIR0,VQLM,FORCE,STRESS)
       DO IAT1=THISTASK,NAT,NTASKS
         ISP1=ISPECIES(IAT1)
         DO IAT2=IAT1,NAT
@@ -171,6 +177,7 @@
           ENDDO
         ENDDO
       ENDDO
+!$omp end parallel do
 !
 !     ==========================================================================
 !     ==  ADD UP ENERGIES                                                     ==
@@ -374,10 +381,8 @@
       GOFXS = EXP(-XS**2)
       GOFXB = EXP(-XB**2)
       SVAR=SQRT(PI)/2.D0
-      CALL LIB$ERFR8(XS,QLS)
-      QLS=SVAR*QLS
-      CALL LIB$ERFR8(XB,QLB)
-      QLB=SVAR*QLB
+      QLS=SVAR*ERF(XS)
+      QLB=SVAR*ERF(XB)
       DQS=-XS*GOFXS
       DQB=-XB*GOFXB
       FACS=1.D0/XS

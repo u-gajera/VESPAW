@@ -131,6 +131,7 @@ END MODULE TRACE_MODULE
 !     **  MATCHED BY A TRACE$POP BEFORE LEAVING                               **
 !     **************************************************************************
       USE TRACE_MODULE
+      USE OMP_LIB
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN):: CURRENT_
       REAL(8)                :: MAXMEM
@@ -140,6 +141,7 @@ END MODULE TRACE_MODULE
       INTEGER(4)              :: NFILTRACE
 !     **************************************************************************
       IF(TOFF) RETURN
+      IF(OMP_IN_PARALLEL()) RETURN
       IF(TFIRST) CALL TRACE_FIRST
       CALL USAGE$GET('MAXMEM',MAXMEM)
       CALL DATE_AND_TIME(DATE,TIME)
@@ -186,14 +188,16 @@ END MODULE TRACE_MODULE
 !     ** CHECK A SUBROUTINE OUT OF THE TRACE STACK                            **
 !     **************************************************************************
       USE TRACE_MODULE
+      USE OMP_LIB
       IMPLICIT NONE
       REAL(8)          :: MAXMEM
       REAL(8)          :: MBYTE=2.D0**20
-      CHARACTER(8)           :: DATE
-      CHARACTER(10)          :: TIME
-      INTEGER(4)              :: NFILTRACE
+      CHARACTER(8)     :: DATE
+      CHARACTER(10)    :: TIME
+      INTEGER(4)       :: NFILTRACE
 !     **************************************************************************
       IF(TOFF) RETURN
+      IF(OMP_IN_PARALLEL()) RETURN
       IF(TFIRST) CALL TRACE_FIRST
       CALL USAGE$GET('MAXMEM',MAXMEM)
       CALL DATE_AND_TIME(DATE,TIME)
@@ -261,11 +265,13 @@ END MODULE TRACE_MODULE
 !     ** INCLUDE A COMMENT INTO THE TRACE STACK                               **
 !     **************************************************************************
       USE TRACE_MODULE
+      USE OMP_LIB
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN) :: MARK
       INTEGER(4)              :: NFILTRACE
 !     **************************************************************************
       IF(TOFF) RETURN
+      IF(OMP_IN_PARALLEL()) RETURN
       IF(TFIRST) CALL TRACE_FIRST
 !
 !     ==========================================================================

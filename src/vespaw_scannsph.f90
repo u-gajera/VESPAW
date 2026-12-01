@@ -699,3 +699,27 @@ END MODULE NSPH_SCAN_MODULE
       DEALLOCATE(DRHO,Y,DX,DY,DZ,RQ,DRQ,GXQ,GYQ,GZQ,VQ,AR,AX,AY,AZ)
       RETURN
       END
+!
+!     ..................................................................
+      SUBROUTINE AUGMENTATION_XC_NSPH_PREINIT(MAXLMRX)
+!     ******************************************************************
+!     **  SERIALLY PRE-INITIALIZES NSPH_SCAN_MODULE ANGULAR QUADRATURE**
+!     **  ARRAYS TO AT LEAST MAXLMRX BEFORE OMP PARALLEL ATOM LOOPS.    **
+!     ******************************************************************
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN) :: MAXLMRX
+      INTEGER(4),SAVE       :: NTH=14,NPH=24
+      LOGICAL(4),SAVE       :: TINIGRID=.FALSE.
+      CHARACTER(16)         :: CENV
+      INTEGER(4)            :: MAXLX
+!     ******************************************************************
+      IF(.NOT.TINIGRID) THEN
+        CENV=' '
+        CALL GET_ENVIRONMENT_VARIABLE('VESPAW_XCNSPH_GRID',CENV)
+        IF(LEN_TRIM(CENV).GT.0) READ(CENV,*) NTH,NPH
+        TINIGRID=.TRUE.
+      END IF
+      MAXLX=NINT(SQRT(REAL(MAX(1,MAXLMRX),KIND=8)))-1
+      CALL NSPH_SCAN_BUILDGRID(MAXLX,NTH,NPH)
+      RETURN
+      END

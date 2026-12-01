@@ -1369,14 +1369,20 @@
       REAL(8)                 :: CC(3,3)
       COMPLEX(8)              :: P0(3,3,LMRXX),PM(3,3,LMRXX),PT(3,3)
       REAL(8)   ,PARAMETER    :: R8SMALL=1.D-20
+      REAL(8)                 :: GBAS_SF(3,3),KVEC_SF(3)
+      INTEGER(4)              :: NR1_SF,NR2_SF,NR3_SF
+      INTEGER(4),ALLOCATABLE  :: IGVEC_SF(:,:)
+      COMPLEX(8),ALLOCATABLE  :: RHO2_L(:),POT_L(:)
+      REAL(8)                 :: VB_L,STRESS_L(3,3)
 !      REAL(8)                 :: STRESSA(3,3),STRESSB(3,3),STRESSC(3,3)
 !     ******************************************************************
       PI=4.D0*ATAN(1.D0)
       FPI=4.D0*PI
       Y0=1.D0/SQRT(FPI)
       CALL PLANEWAVE$GETI4('NGAMMA',NGAMMA)
+      ALLOCATE(IGVEC_SF(3,NGL))
+      CALL PLANEWAVE$SF_GETMETA(NGL,GBAS_SF,KVEC_SF,NR1_SF,NR2_SF,NR3_SF,IGVEC_SF)
 !
-      ALLOCATE(EIGR(NGL))
       ALLOCATE(RHO2(NGL))
       ALLOCATE(VG(NGL))
 !
@@ -1391,6 +1397,13 @@
       POT(:)=(0.D0,0.D0)
       RHO2(:)=RHO(:)
 !
+!$omp parallel default(shared) &
+!$omp private(IAT,ISP,LM,L,M,CSVAR,CFAC,EIGR,IG,RHO2_L,POT_L,VB_L) if(NAT.GT.1)
+      ALLOCATE(EIGR(NGL),RHO2_L(NGL),POT_L(NGL))
+      RHO2_L(:)=(0.D0,0.D0)
+      POT_L(:)=(0.D0,0.D0)
+      VB_L=0.D0
+!$omp do schedule(static)
       DO IAT=1,NAT
         ISP=ISPECIES(IAT)
         LM=0
@@ -1402,9 +1415,10 @@
             CFAC(LM)=CSVAR*QLM(LM,IAT)
           ENDDO
         ENDDO
-        CALL PLANEWAVE$STRUCTUREFACTOR(TAU0(1,IAT),NGL,EIGR)
+        CALL PLANEWAVE_STRUCTUREFACTOR(TAU0(1,IAT),GBAS_SF,KVEC_SF &
+     &       ,NR1_SF,NR2_SF,NR3_SF,NGL,IGVEC_SF,EIGR)
         IF(NGAMMA.NE.0) THEN
-          VB=VB+QLM(1,IAT)*Y0*V0(NGAMMA,ISP)
+          VB_L=VB_L+QLM(1,IAT)*Y0*V0(NGAMMA,ISP)
         END IF
         DO IG=1,NGL
           CSVAR=(0.D0,0.D0)
@@ -1412,10 +1426,18 @@
             CSVAR=CSVAR+CFAC(LM)*YLMOFG(LM,IG)
           ENDDO
           CSVAR=CSVAR*EIGR(IG)
-          RHO2(IG)    =RHO2(IG)    +CSVAR*G0(IG,ISP)
-          POT(IG)=POT(IG)+CSVAR*V0(IG,ISP)+VBARG(IG,ISP)*Y0*EIGR(IG)
+          RHO2_L(IG)=RHO2_L(IG)+CSVAR*G0(IG,ISP)
+          POT_L(IG)=POT_L(IG)+CSVAR*V0(IG,ISP)+VBARG(IG,ISP)*Y0*EIGR(IG)
         ENDDO
       ENDDO
+!$omp end do
+!$omp critical(vespaw_hartree_1)
+      RHO2(:)=RHO2(:)+RHO2_L(:)
+      POT(:)=POT(:)+POT_L(:)
+      VB=VB+VB_L
+!$omp end critical(vespaw_hartree_1)
+      DEALLOCATE(EIGR,RHO2_L,POT_L)
+!$omp end parallel
 !
 !     ==================================================================
 !     ==  ADD BACKGROUND                                              ==
@@ -1503,8 +1525,18 @@
       ENDDO
       VQLM(:,:)=0.D0
       FORCE(:,:)=0.D0
+      IF(TSTRESS) THEN
+        CALL SPHERICAL$CCMAT0(LMRXX,1,LM2,CC)
+        CALL SPHERICAL$CCMATM(LMRXX,1,LM2,CC)
+      END IF
+!$omp parallel default(shared) &
+!$omp private(IAT,ISP,LM1,I,LM2,CC,P0,PM,EIGR,IG,CSVAR0,CSVAR,AVAL,CSUM,LM,CVAL,SVAR,BVAL,DVAL,J,PT,STRESS_L) if(NAT.GT.1)
+      ALLOCATE(EIGR(NGL))
       PT(:,:)=0.D0
+      STRESS_L(:,:)=0.D0
+!$omp do schedule(static)
       DO IAT=1,NAT
+        ISP=ISPECIES(IAT)
         IF(TSTRESS) THEN
           P0(:,:,:)=0.D0
           PM(:,:,:)=0.D0
@@ -1512,18 +1544,18 @@
             DO I=1,10
               CALL SPHERICAL$CCMAT0(LM1,I,LM2,CC)
               IF(LM2.EQ.0) EXIT
-              P0(:,:,LM2)=P0(:,:,LM2)+CFAC(LM1)*QLM(LM1,IAT)*CC(:,:)
+              P0(:,:,LM2)=P0(:,:,LM2)+CFAC(LM1)*QLM(LM1,IAT)*TRANSPOSE(CC(:,:))
             ENDDO
             DO I=1,10
               CALL SPHERICAL$CCMATM(LM1,I,LM2,CC)
               IF(LM2.EQ.0) EXIT
-              PM(:,:,LM2)=PM(:,:,LM2)+CFAC(LM1)*QLM(LM1,IAT)*CC(:,:)
+              PM(:,:,LM2)=PM(:,:,LM2)+CFAC(LM1)*QLM(LM1,IAT)*TRANSPOSE(CC(:,:))
             ENDDO
           ENDDO
         END IF
 
-        ISP=ISPECIES(IAT)
-        CALL PLANEWAVE$STRUCTUREFACTOR(TAU0(1,IAT),NGL,EIGR)
+        CALL PLANEWAVE_STRUCTUREFACTOR(TAU0(1,IAT),GBAS_SF,KVEC_SF &
+     &       ,NR1_SF,NR2_SF,NR3_SF,NGL,IGVEC_SF,EIGR)
         DO IG=1,NGL
           IF(IG.EQ.NGAMMA) THEN
             CSVAR0=(G0(IG,ISP)*CONJG(VG(IG))+V0(IG,ISP)*CONJG(RHO2(IG)))
@@ -1557,18 +1589,20 @@
             SVAR=REAL(DVAL+BVAL*CSUM,KIND=8)/(G2(IG)+R8SMALL)
             DO I=1,3
               DO J=1,3
-                STRESS(I,J)=STRESS(I,J)- REAL(PT(I,J)*AVAL,KIND=8) &
-     &                                 - GVEC(I,IG)*GVEC(J,IG)*SVAR
-!
-!                STRESSA(I,J)=STRESSA(I,J)- REAL(PT(I,J)*AVAL,KIND=8) 
-!                STRESSB(I,J)=STRESSB(I,J)- GVEC(I,IG)*GVEC(J,IG)*REAL(DVAL,KIND=8)/(G2(IG)+R8SMALL)
-!                STRESSC(I,J)=STRESSC(I,J)- GVEC(I,IG)*GVEC(J,IG)*REAL(BVAL*CSUM,KIND=8)/(G2(IG)+R8SMALL)
+                STRESS_L(I,J)=STRESS_L(I,J)- REAL(PT(I,J)*AVAL,KIND=8) &
+     &                                     - GVEC(I,IG)*GVEC(J,IG)*SVAR
               ENDDO
             ENDDO
             PT(:,:)=0.D0  ! RESET FOR NEXT G-VECTOR
           END IF
         ENDDO
       ENDDO
+!$omp end do
+!$omp critical(vespaw_hartree_2)
+      IF(TSTRESS) STRESS(:,:)=STRESS(:,:)+STRESS_L(:,:)
+!$omp end critical(vespaw_hartree_2)
+      DEALLOCATE(EIGR)
+!$omp end parallel
 !
 !     ==================================================================
 !     ==  MULTIPLY WITH INTEGRATION WEIGHT                            ==
@@ -1580,7 +1614,7 @@
       STRESS=STRESS*2.D0*GWEIGHT
 
       DEALLOCATE(VG)
-      DEALLOCATE(EIGR)
+      DEALLOCATE(IGVEC_SF)
       DEALLOCATE(RHO2)
       RETURN
       END

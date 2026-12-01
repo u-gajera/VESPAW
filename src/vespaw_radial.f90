@@ -1469,6 +1469,7 @@ INTEGER(4)                        :: NR
 REAL(8)                           :: XEXP
 REAL(8)   ,PARAMETER              :: RMIN=1.D-8  ! OFFSET OF INNERMOST POINT 
                                                  !TO AVOID DIVIDE BY ZERO
+!$omp threadprivate(R1,DEX,NR,XEXP)
 END MODULE SHLOGRADIAL_MODULE
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
@@ -1548,13 +1549,17 @@ END MODULE SHLOGRADIAL_MODULE
       NR=GRIDARRAY(GID)%NR
       XEXP=EXP(DEX)
       IF(.NOT.ASSOCIATED(GRIDARRAY(GID)%R)) THEN
-        ALLOCATE(GRIDARRAY(GID)%R(NR))
-        RI=R1/XEXP
-        DO IR=1,NR 
-          RI=RI*XEXP
-          GRIDARRAY(GID)%R(IR)=RI-R1
-        ENDDO
-        GRIDARRAY(GID)%R(1)=RMIN
+!$omp critical(vespaw_shlog_grid)
+        IF(.NOT.ASSOCIATED(GRIDARRAY(GID)%R)) THEN
+          ALLOCATE(GRIDARRAY(GID)%R(NR))
+          RI=R1/XEXP
+          DO IR=1,NR 
+            RI=RI*XEXP
+            GRIDARRAY(GID)%R(IR)=RI-R1
+          ENDDO
+          GRIDARRAY(GID)%R(1)=RMIN
+        END IF
+!$omp end critical(vespaw_shlog_grid)
       END IF
       RETURN
       END
@@ -2098,6 +2103,7 @@ REAL(8)                        :: R1
 REAL(8)                        :: DEX
 INTEGER(4)                     :: NR
 REAL(8)                        :: XEXP
+!$omp threadprivate(R1,DEX,NR,XEXP)
 END MODULE LOGRADIAL_MODULE
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
@@ -2168,12 +2174,16 @@ END MODULE LOGRADIAL_MODULE
       XEXP=EXP(DEX)
 
       IF(.NOT.ASSOCIATED(GRIDARRAY(GID)%R)) THEN
-        ALLOCATE(GRIDARRAY(GID)%R(NR))
-        RI=R1/XEXP
-        DO IR=1,NR
-          RI=RI*XEXP
-          GRIDARRAY(GID)%R(IR)=RI
-        ENDDO       
+!$omp critical(vespaw_log_grid)
+        IF(.NOT.ASSOCIATED(GRIDARRAY(GID)%R)) THEN
+          ALLOCATE(GRIDARRAY(GID)%R(NR))
+          RI=R1/XEXP
+          DO IR=1,NR
+            RI=RI*XEXP
+            GRIDARRAY(GID)%R(IR)=RI
+          ENDDO       
+        END IF
+!$omp end critical(vespaw_log_grid)
       END IF
       RETURN
       END

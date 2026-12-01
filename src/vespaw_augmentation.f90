@@ -117,14 +117,20 @@ END MODULE AUGMENTATION_MODULE
       CHARACTER(*),INTENT(IN) :: ID_
       REAL(8)     ,INTENT(IN) :: VAL_
       INTEGER(4)              :: I
+      LOGICAL(4)              :: TFOUND
 !     ******************************************************************
+      TFOUND=.FALSE.
+!$omp critical(vespaw_aug_add)
       IF(.NOT.TINI) CALL AUGMENTATION_INI
       DO I=1,NE
         IF(ID_.EQ.ID(I)) THEN
           VAL(I)=VAL(I)+VAL_
-          RETURN
+          TFOUND=.TRUE.
+          EXIT
         END IF
       ENDDO
+!$omp end critical(vespaw_aug_add)
+      IF(TFOUND) RETURN
       CALL ERROR$MSG('ID NOT RECOGNIZED')
       CALL ERROR$CHVAL('ID ON INPUT   ',ID_)
       DO I=1,NE
@@ -218,6 +224,7 @@ END MODULE AUGMENTATION_MODULE
 !     ==================================================================
 !     ==   RECEIVE PARTIAL WAVES FROM SETUP OBJECT                    ==
 !     ==================================================================
+!$omp critical(vespaw_setup)
       CALL SETUP$ISELECT(ISP)
       CALL SETUP$GETI4('GID',GID)
       CALL RADIAL$GETI4(GID,'NR',NR)
@@ -239,6 +246,8 @@ END MODULE AUGMENTATION_MODULE
       CALL SETUP$GETR8A('AECORE',NR,AECORE)
       CALL SETUP$GETR8A('PSCORE',NR,PSCORE)
       CALL SETUP$GETR8('AEZ',AEZ)
+      CALL SETUP$UNSELECT()
+!$omp end critical(vespaw_setup)
 !     
 !     ==================================================================
 !     ==   CALCULATE ONE CENTER CHARGE DENSITY                        ==
@@ -263,7 +272,6 @@ END MODULE AUGMENTATION_MODULE
         WRITE(*,FMT='(A63)')'MULTIPOLE MOMENTS'
         WRITE(*,FMT='(9E12.5)')QLM(:)
       END IF
-      CALL SETUP$UNSELECT()
                    CALL TRACE$POP
       RETURN
       END
@@ -361,6 +369,7 @@ END MODULE AUGMENTATION_MODULE
 !     ==================================================================
 !     ==  COLLECT ATOM-TYPE SPECIFIC INFORMATION FROM SETUP OBJECT    ==
 !     ==================================================================
+!$omp critical(vespaw_setup)
       CALL SETUP$ISELECT(ISP)
       CALL SETUP$GETI4('GID',GID)
       CALL RADIAL$GETI4(GID,'NR',NR)
@@ -400,6 +409,7 @@ END MODULE AUGMENTATION_MODULE
       CALL AUGMENTATION_EXPANDDA(LNX,LMNX,LOX,NDIMD,DTKIN1,DTKIN)
       DEALLOCATE(DTKIN1)
       CALL SETUP$UNSELECT()
+!$omp end critical(vespaw_setup)
 !
 !     ==================================================================
 !     ==  SELF TEST                                                   ==
@@ -507,9 +517,11 @@ END MODULE AUGMENTATION_MODULE
 !     ================================================================
 !     ==  NEW SOFT CORE                                             ==
 !     ================================================================
+!$omp critical(vespaw_setup)
       CALL SETUP$ISELECT(ISP)
       CALL SETUP$GETCH('SOFTCORETYPE',SOFTCORETYPE)
       CALL SETUP$UNSELECT()
+!$omp end critical(vespaw_setup)
       IF(SOFTCORETYPE.EQ.'NONE') THEN
         DECORE=0.D0
       ELSE 
@@ -630,6 +642,7 @@ END MODULE AUGMENTATION_MODULE
 !     ==========================================================================
 !     ==  SEND DENSITIES TO HYPERFINE-PARAMETER OBJECT                        ==
 !     ==========================================================================
+!$omp critical(vespaw_sphere_io)
       CALL AUGMENTATION_FEEDHYPERFINE(GID,NR,LMRX,NDIMD &
      &         ,IAT,AERHO,AECORE,PSRHO,PSCORE,AEHPOT,PSHPOT)
 !     
@@ -645,6 +658,7 @@ END MODULE AUGMENTATION_MODULE
 !     ==  EVALUATE CORE SHIFTS                                                ==
 !     ==========================================================================
       CALL CORE_CORESHIFTS(IAT,ISP,GID,NR,LMRX,AETOTPOT)
+!$omp end critical(vespaw_sphere_io)
 !
       DEALLOCATE(AEHPOT)
       DEALLOCATE(PSHPOT)
@@ -745,11 +759,13 @@ END MODULE AUGMENTATION_MODULE
 !     ================================================================
 !     ==  APPLY EXTERNAL POTENTIAL                                  ==
 !     ================================================================
+!$omp critical(vespaw_sphere_io)
       CALL ATOMLIST$GETCH('NAME',IAT,ATOM)
       ALLOCATE(DATP(LMNX,LMNX,NDIMD))
       CALL EXTERNAL1CPOT$APPLY(ATOM,LMNX,NDIMD,DENMAT,DATP,DETOT)
       DATH(:,:,:)=DATH(:,:,:)+CMPLX(DATP(:,:,:),0.D0,KIND=8)
       DEALLOCATE(DATP)
+!$omp end critical(vespaw_sphere_io)
       CALL AUGMENTATION_ADD('EXTERNAL 1CENTER POTENTIAL',DETOT)
 !     
 !     ================================================================
@@ -802,6 +818,7 @@ STOP
 !     **                                                              **
 !     **                                                              **
 !     ****************************************** P.E. BLOECHL, 1991 ****
+      USE SPHERICAL_MODULE, ONLY: GAUNTMAT,LMXX
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: NR
       INTEGER(4),INTENT(IN) :: LNX
@@ -812,9 +829,10 @@ STOP
       REAL(8)   ,INTENT(IN) :: PHI(NR,LNX)
       REAL(8)   ,INTENT(OUT):: RHOL(NR,LMRX)
       INTEGER(4)             :: LMN1,LN1,L1,IM1,LMN2,LN2,L2,IM2
-      INTEGER(4)             :: LM1,LM2,LM3
+      INTEGER(4)             :: LM1,LM2,LM3,LMAXX
       REAL(8)                :: CG     !CLEBSCH GORDAN COEFFICIENT
       REAL(8)                :: SVAR
+      REAL(8)                :: PHI12(NR)
 !     ******************************************************************
 !
 !     ==================================================================
@@ -825,6 +843,7 @@ STOP
 !     ==  ADD VALENCE CHARGE DENSITY                                  ==
 !     ==================================================================
       RHOL(:,:)=0.D0
+      LMAXX=LMXX
       LMN1=0
       DO LN1=1,LNX
         L1=LOX(LN1)
@@ -834,17 +853,28 @@ STOP
           LMN2=0
           DO LN2=1,LNX
             L2=LOX(LN2)
+            PHI12(:)=PHI(:,LN1)*PHI(:,LN2)
             DO IM2=1,2*L2+1
               LMN2=LMN2+1
               LM2=L2**2+IM2
-              DO LM3=1,LMRX
-                CALL CLEBSCH(LM1,LM2,LM3,CG)
-                IF(CG.NE.0.D0) THEN
-!                 == ASSUMES REAL PARTIAL WAVES ==================
-                  SVAR=CG*REAL(DENMAT(LMN1,LMN2))
-                  RHOL(:,LM3)=RHOL(:,LM3)+SVAR*PHI(:,LN1)*PHI(:,LN2)
-                END IF
-              ENDDO
+              IF(MAX(LM1,LM2,LMRX).LE.LMAXX) THEN
+                DO LM3=1,LMRX
+                  CG=GAUNTMAT(LM1,LM2,LM3)
+                  IF(CG.NE.0.D0) THEN
+                    SVAR=CG*REAL(DENMAT(LMN1,LMN2))
+                    RHOL(:,LM3)=RHOL(:,LM3)+SVAR*PHI12(:)
+                  END IF
+                ENDDO
+              ELSE
+                DO LM3=1,LMRX
+                  CALL CLEBSCH(LM1,LM2,LM3,CG)
+                  IF(CG.NE.0.D0) THEN
+!                   == ASSUMES REAL PARTIAL WAVES ==================
+                    SVAR=CG*REAL(DENMAT(LMN1,LMN2))
+                    RHOL(:,LM3)=RHOL(:,LM3)+SVAR*PHI12(:)
+                  END IF
+                ENDDO
+              END IF
             ENDDO
           ENDDO
         ENDDO
@@ -2483,6 +2513,7 @@ STOP
 !     **  THE ONE-CENTER POTENTIALS WITH THE PARTIAL WAVES            **
 !     **                                                              **
 !     ******************************************************************
+      USE SPHERICAL_MODULE, ONLY: GAUNTMAT,LMXX
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: GID
       INTEGER(4),INTENT(IN) :: NR
@@ -2498,7 +2529,7 @@ STOP
       REAL(8)   ,INTENT(OUT):: DATH(LMNX,LMNX,NDIMD)
       INTEGER(4)            :: LMN1,LMN2
       INTEGER(4)            :: LN1,LN2
-      INTEGER(4)            :: LM1,LM2,LM3
+      INTEGER(4)            :: LM1,LM2,LM3,LMAXX
       INTEGER(4)            :: L1,L2
       INTEGER(4)            :: IM1,IM2
       INTEGER(4)            :: ISPIN
@@ -2507,21 +2538,24 @@ STOP
       REAL(8)               :: DWORK1(NR)
       REAL(8)               :: CG
       REAL(8)               :: SVAR
-      REAL(8)               :: R(NR)
+      REAL(8)               :: R(NR),R2(NR)
 !     ******************************************************************
       CALL RADIAL$R(GID,NR,R)
+      R2(:)=R(:)**2
+      LMAXX=LMXX
       DATH(:,:,:)=0.D0
       LMN1=0
       DO LN1=1,LNX
         L1=LOX(LN1)
         DO IM1=1,2*L1+1
           LMN1=LMN1+1
-          LMN2=0
           LM1=L1**2+IM1
+          LMN2=0
           DO LN2=1,LNX
             L2=LOX(LN2)
             DO IM2=1,2*L2+1
               LMN2=LMN2+1
+              IF(LMN2.LT.LMN1) CYCLE
               LM2=L2**2+IM2
 !     
 !             ==========================================================
@@ -2530,25 +2564,38 @@ STOP
 !             ==========================================================
               AEDMU(:,:)=0.D0
               PSDMU(:,:)=0.D0
-              DO LM3=1,LMRX
-                CALL CLEBSCH(LM1,LM2,LM3,CG)
-                IF(CG.NE.0.D0) THEN
-                  DO ISPIN=1,NDIMD
-                    AEDMU(:,ISPIN)=AEDMU(:,ISPIN)+CG*AEPOT(:,LM3,ISPIN)
-                    PSDMU(:,ISPIN)=PSDMU(:,ISPIN)+CG*PSPOT(:,LM3,ISPIN)
-                  ENDDO
-                END IF
-              ENDDO
+              IF(MAX(LM1,LM2,LMRX).LE.LMAXX) THEN
+                DO LM3=1,LMRX
+                  CG=GAUNTMAT(LM1,LM2,LM3)
+                  IF(CG.NE.0.D0) THEN
+                    DO ISPIN=1,NDIMD
+                      AEDMU(:,ISPIN)=AEDMU(:,ISPIN)+CG*AEPOT(:,LM3,ISPIN)
+                      PSDMU(:,ISPIN)=PSDMU(:,ISPIN)+CG*PSPOT(:,LM3,ISPIN)
+                    ENDDO
+                  END IF
+                ENDDO
+              ELSE
+                DO LM3=1,LMRX
+                  CALL CLEBSCH(LM1,LM2,LM3,CG)
+                  IF(CG.NE.0.D0) THEN
+                    DO ISPIN=1,NDIMD
+                      AEDMU(:,ISPIN)=AEDMU(:,ISPIN)+CG*AEPOT(:,LM3,ISPIN)
+                      PSDMU(:,ISPIN)=PSDMU(:,ISPIN)+CG*PSPOT(:,LM3,ISPIN)
+                    ENDDO
+                  END IF
+                ENDDO
+              END IF
 !     
 !             ==========================================================
-!             ==  PERFORM NOW THE INTEGRATION                         ==
+!             ==  PERFORM NOW THE INTEGRATION (SYMMETRIC IN LMN1,LMN2)==
 !             ==========================================================
               DO ISPIN=1,NDIMD
                 DWORK1(:)= &
      &               (AEDMU(:,ISPIN)*AEPHI(:,LN1)*AEPHI(:,LN2) &
-     &               -PSDMU(:,ISPIN)*PSPHI(:,LN1)*PSPHI(:,LN2))*R(:)**2
+     &               -PSDMU(:,ISPIN)*PSPHI(:,LN1)*PSPHI(:,LN2))*R2(:)
                 CALL RADIAL$INTEGRAL(GID,NR,DWORK1,SVAR)
-                DATH(LMN1,LMN2,ISPIN)=DATH(LMN1,LMN2,ISPIN)+SVAR
+                DATH(LMN1,LMN2,ISPIN)=SVAR
+                DATH(LMN2,LMN1,ISPIN)=SVAR
               ENDDO
             ENDDO
           ENDDO
@@ -2822,6 +2869,7 @@ END MODULE EXPERTNAL1CPOT_MODULE
 !     **************************************************************************
       DATH(:,:,:)=0.D0
       ETOT=0.D0
+      IF(NPOT.EQ.0) RETURN
 !
 !     ==========================================================================
 !     ==  SELECT POTENTIAL                                                    ==
@@ -2829,6 +2877,11 @@ END MODULE EXPERTNAL1CPOT_MODULE
 !     == DETERMINE ID OF THE ATOM TYPE (SPECIES)
       CALL ATOMLIST$INDEX(ATOM,IAT)
       CALL ATOMLIST$GETI4('ISPECIES',IAT,ISP)
+!$omp critical(vespaw_setup)
+      CALL SETUP$ISELECT(ISP)
+      CALL SETUP$GETCH('ID',SPECIES)
+      CALL SETUP$UNSELECT()
+!$omp end critical(vespaw_setup)
 !
       TACTIVE=.FALSE.
       DO IPOT=1,NPOT
@@ -2915,6 +2968,7 @@ END MODULE EXPERTNAL1CPOT_MODULE
 !       ========================================================================
         CALL ATOMLIST$INDEX(ATOM,IAT)
         CALL ATOMLIST$GETI4('ISPECIES',IAT,ISP)
+!$omp critical(vespaw_setup)
         CALL SETUP$ISELECT(ISP)
         CALL SETUP$GETI4('GID',GID)
         CALL SETUP$GETCH('ID',SPECIES)
@@ -2927,6 +2981,7 @@ END MODULE EXPERTNAL1CPOT_MODULE
         ALLOCATE(AEPHI(NR,LNX))
         CALL SETUP$GETR8A('AEPHI',NR*LNX,AEPHI)
         CALL SETUP$UNSELECT()
+!$omp end critical(vespaw_setup)
 !
 !       ========================================================================
 !       == SPECIFY SHAPE OF THE EXTERNAL POTENTIAL                            ==

@@ -8,7 +8,10 @@
 ##                                                                                     ##
 ##  Optionally add -DCPPVAR_MPI_CUDA_AWARE to CPPFLAGS when built against a            ##
 ##  CUDA-aware MPI implementation (OpenMPI + UCX/GDR or MVAPICH2-GDR).                 ##
-##  Optionally set CUDADIR / NVCCFLAGS GPU architecture (e.g. -arch=sm_80 / sm_90).    ##
+##  Optionally set CUDADIR or VESPAW_CUDA_ARCH for NVCC target architecture:        ##
+##    - default: -arch=native (optimal for the build GPU)                            ##
+##    - portable A100+H100+Blackwell fatbin:                                         ##
+##      VESPAW_CUDA_ARCH="-gencode arch=compute_80,code=sm_80 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120" ##
 ##                                                                                     ##
 #########################################################################################
 #
@@ -23,7 +26,7 @@ FFTDIR="/usr"
 MPIDIR="/usr"
 CUDADIR="/usr/local/cuda"
 NVCC="${CUDADIR}/bin/nvcc"
-NVCCFLAGS="-O3 -arch=native -Xcompiler -fPIC -I${CUDADIR}/include"
+NVCCFLAGS="-O3 ${VESPAW_CUDA_ARCH:--arch=native} -Xcompiler -fPIC -I${CUDADIR}/include"
 #
 FFT_HEADER="/usr/include/fftw3.f03"
 MPI_HEADER="/usr/include/mpif.h"
@@ -39,10 +42,10 @@ FCFLAGS_DBG="-c -g -fbounds-check -fimplicit-none"
 LDFLAGS_SCALAR="-I${OBJDIR} -L${OBJDIR} -L${LAPACKDIR}/lib64 -L/usr/lib/aarch64-linux-gnu -L/usr/lib/aarch64-linux-gnu/hdf5/serial -L/usr/lib/x86_64-linux-gnu -L/usr/lib/x86_64-linux-gnu/hdf5/serial -L${CUDADIR}/lib64 -Wl,-rpath,${CUDADIR}/lib64"
 LDFLAGS_PARALLEL="-I${OBJDIR} -L${OBJDIR} -L${LAPACKDIR}/lib64 -L${MPIDIR}/lib64 -L/usr/lib/aarch64-linux-gnu -L/usr/lib/aarch64-linux-gnu/hdf5/serial -L/usr/lib/x86_64-linux-gnu -L/usr/lib/x86_64-linux-gnu/hdf5/serial -L${CUDADIR}/lib64 -Wl,-rpath,${CUDADIR}/lib64"
 #
-LIBS_SCALAR="-lcudart -lcufft -lcublas -lcusolver -lstdc++ -lopenblas -llapack -lhdf5_hl_fortran -lhdf5_fortran -lhdf5_hl -lhdf5 -lpthread -lm -fopenmp"
-LIBS_PARALLEL="-lcudart -lcufft -lcublas -lcusolver -lstdc++ -lopenblas -llapack -lhdf5_hl_fortran -lhdf5_fortran -lhdf5_hl -lhdf5 -lpthread -lm -fopenmp"
+LIBS_SCALAR="-lcudart -lcufft -lcublas -lcusolver -lstdc++ -lopenblas -lfftw3 -llapack -lhdf5_hl_fortran -lhdf5_fortran -lhdf5_hl -lhdf5 -lpthread -lm -fopenmp"
+LIBS_PARALLEL="-lcudart -lcufft -lcublas -lcusolver -lstdc++ -lopenblas -lfftw3 -llapack -lhdf5_hl_fortran -lhdf5_fortran -lhdf5_hl -lhdf5 -lpthread -lm -fopenmp"
 #
-CPPFLAGS="-DCPPVAR_GPU_CUDA -DCPPVAR_FFT_CUFFT -DCPPVAR_BLAS_OPENBLAS -DCPPVAR_HDF5 -DCPPVAR_U77 -DCPPVAR_COMPILER_G95 "
+CPPFLAGS="-DCPPVAR_GPU_CUDA -DCPPVAR_FFT_FFTW3 -DCPPVAR_BLAS_OPENBLAS -DCPPVAR_HDF5 -DCPPVAR_U77 -DCPPVAR_COMPILER_G95 "
 #
 FEXT="f90"
 

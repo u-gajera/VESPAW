@@ -2292,19 +2292,36 @@ INTEGER(4) :: I,J
       REAL(8)   ,INTENT(IN) :: H(N,N)
       REAL(8)   ,INTENT(OUT):: E(N)
       REAL(8)   ,INTENT(OUT):: U(N,N)
-      REAL(8)               :: WORK(3*N)
+      REAL(8)   ,ALLOCATABLE :: WORK(:)
+      INTEGER(4),ALLOCATABLE :: IWORK(:)
+      REAL(8)               :: WORK_Q(1)
+      INTEGER(4)            :: IWORK_Q(1),LWORK,LIWORK
       INTEGER(4)            :: INFO
       LOGICAL   ,PARAMETER  :: TTEST=.FALSE.
       REAL(8)               :: DEV
       REAL(8)  ,ALLOCATABLE :: EMAT(:,:)
       INTEGER(4)            :: I
+      EXTERNAL DSYEVD
 !     ******************************************************************
 !
 !     ==================================================================
 !     == DIAGONALIZE                                                  ==
 !     ==================================================================
+      IF(N.LE.0) RETURN
+      IF(N.EQ.1) THEN
+        E(1)=H(1,1)
+        U(1,1)=1.D0
+        RETURN
+      END IF
       U=0.5D0*(H+TRANSPOSE(H))
-      CALL DSYEV('V','U',N,U,N,E,WORK,3*N,INFO )
+      LWORK=-1
+      LIWORK=-1
+      CALL DSYEVD('V','U',N,U,N,E,WORK_Q,LWORK,IWORK_Q,LIWORK,INFO)
+      LWORK=MAX(1,INT(WORK_Q(1)))
+      LIWORK=MAX(1,IWORK_Q(1))
+      ALLOCATE(WORK(LWORK),IWORK(LIWORK))
+      CALL DSYEVD('V','U',N,U,N,E,WORK,LWORK,IWORK,LIWORK,INFO)
+      DEALLOCATE(WORK,IWORK)
 !
 !     ==================================================================
 !     == CHECK ERROR CODE                                             ==
@@ -2378,18 +2395,21 @@ INTEGER(4) :: I,J
       COMPLEX(8),INTENT(IN) :: H(N,N)
       REAL(8)   ,INTENT(OUT):: E(N)
       COMPLEX(8),INTENT(OUT):: U(N,N)
-      INTEGER(4),PARAMETER  :: LWMAX=4000
-      COMPLEX(8)            :: CWORK(LWMAX)
-      REAL(8)               :: RWORK(3*N-2)
+      COMPLEX(8),ALLOCATABLE:: CWORK(:)
+      COMPLEX(8)            :: CWORK_Q(1)
+      REAL(8)   ,ALLOCATABLE:: RWORK(:),HR(:,:),DWORK(:)
+      INTEGER(4),ALLOCATABLE:: IWORK(:)
+      REAL(8)               :: RWORK_Q(1),DWORK_Q(1)
+      INTEGER(4)            :: IWORK_Q(1)
       INTEGER(4)            :: I
       LOGICAL   ,PARAMETER  :: TTEST=.FALSE.
       COMPLEX(8),ALLOCATABLE:: RES(:,:)
-      INTEGER(4)            :: LWORK
+      INTEGER(4)            :: LWORK,LRWORK,LIWORK
       INTEGER(4)            :: INFO
-      COMPLEX(8)            :: CH(N,N)
       LOGICAL(4)            :: TGPUDONE
-      EXTERNAL ZHEEV
+      EXTERNAL ZHEEVD,DSYEVD
 !     ******************************************************************
+      IF(N.LE.0) RETURN
       TGPUDONE=.FALSE.
       IF(VESPAW$GPU_ENABLED()) THEN
         CALL VESPAW$GPU_ZHEEVD(N,H,E,U,TGPUDONE)
@@ -2398,17 +2418,32 @@ INTEGER(4) :: I,J
 !     == DIAGONALIZE                                                  ==
 !     ==================================================================
       IF(.NOT.TGPUDONE) THEN
-        IF(LWMAX.LT.2*N) THEN
-          CALL ERROR$MSG('HARDWIRED LIMIT LWMAX SMALLER THAN 2*N')
-          CALL ERROR$I4VAL('LWMAX',LWMAX)
-          CALL ERROR$I4VAL('2*N',2*N)
-          CALL ERROR$STOP('LIB_LAPACK_ZHEEV')
+        IF(MAXVAL(ABS(AIMAG(H))).EQ.0.D0) THEN
+          ALLOCATE(HR(N,N))
+          HR=0.5D0*(REAL(H,KIND=8)+TRANSPOSE(REAL(H,KIND=8)))
+          LWORK=-1
+          LIWORK=-1
+          CALL DSYEVD('V','L',N,HR,N,E,DWORK_Q,LWORK,IWORK_Q,LIWORK,INFO)
+          LWORK=MAX(1,INT(DWORK_Q(1)))
+          LIWORK=MAX(1,IWORK_Q(1))
+          ALLOCATE(DWORK(LWORK),IWORK(LIWORK))
+          CALL DSYEVD('V','L',N,HR,N,E,DWORK,LWORK,IWORK,LIWORK,INFO)
+          DEALLOCATE(DWORK,IWORK)
+          IF(INFO.EQ.0) U=CMPLX(HR,0.D0,KIND=8)
+          DEALLOCATE(HR)
+        ELSE
+          U=0.5D0*(H+TRANSPOSE(CONJG(H)))
+          LWORK=-1
+          LRWORK=-1
+          LIWORK=-1
+          CALL ZHEEVD('V','L',N,U,N,E,CWORK_Q,LWORK,RWORK_Q,LRWORK,IWORK_Q,LIWORK,INFO) !LAPACK
+          LWORK=MAX(1,INT(REAL(CWORK_Q(1),KIND=8)))
+          LRWORK=MAX(1,INT(RWORK_Q(1)))
+          LIWORK=MAX(1,IWORK_Q(1))
+          ALLOCATE(CWORK(LWORK),RWORK(LRWORK),IWORK(LIWORK))
+          CALL ZHEEVD('V','L',N,U,N,E,CWORK,LWORK,RWORK,LRWORK,IWORK,LIWORK,INFO) !LAPACK
+          DEALLOCATE(CWORK,RWORK,IWORK)
         END IF
-        U=0.5D0*(H+TRANSPOSE(CONJG(H)))
-        LWORK=-1
-        CALL ZHEEV('V','L',N,U,N,E,CWORK,LWORK,RWORK,INFO) !LAPACK
-        LWORK=MIN(LWMAX,INT(CWORK(1)))
-        CALL ZHEEV('V','L',N,U,N,E,CWORK,LWORK,RWORK,INFO) !LAPACK
 !
         IF(INFO.NE.0) THEN
           IF(INFO.LT.0) THEN
@@ -2479,20 +2514,32 @@ INTEGER(4) :: I,J
       REAL(8)   ,INTENT(OUT):: E(N)
       REAL(8)   ,INTENT(OUT):: U(N,N)
       REAL(8)               :: B(N,N)      
-      REAL(8)               :: WORK(3*N)
+      REAL(8)   ,ALLOCATABLE:: WORK(:)
+      INTEGER(4),ALLOCATABLE:: IWORK(:)
+      REAL(8)               :: WORK_Q(1)
+      INTEGER(4)            :: IWORK_Q(1),LWORK,LIWORK
       INTEGER(4)            :: INFO
       LOGICAL   ,PARAMETER  :: TTEST=.FALSE.
       REAL(8)   ,ALLOCATABLE:: EMAT(:,:)
       REAL(8)               :: DEV
       INTEGER(4)            :: I
+      EXTERNAL DSYGVD
 !     ******************************************************************
 !
 !     ==================================================================
 !     == DIAGONALIZE                                                  ==
 !     ==================================================================
+      IF(N.LE.0) RETURN
       U=H
       B=S
-      CALL DSYGV(1,'V','U',N,U,N,B,N,E,WORK,3*N,INFO )
+      LWORK=-1
+      LIWORK=-1
+      CALL DSYGVD(1,'V','U',N,U,N,B,N,E,WORK_Q,LWORK,IWORK_Q,LIWORK,INFO)
+      LWORK=MAX(1,INT(WORK_Q(1)))
+      LIWORK=MAX(1,IWORK_Q(1))
+      ALLOCATE(WORK(LWORK),IWORK(LIWORK))
+      CALL DSYGVD(1,'V','U',N,U,N,B,N,E,WORK,LWORK,IWORK,LIWORK,INFO)
+      DEALLOCATE(WORK,IWORK)
 !
 !     ==================================================================
 !     == CHECK ERROR CODE                                             ==
@@ -2559,15 +2606,19 @@ INTEGER(4) :: I,J
       COMPLEX(8),INTENT(IN) :: S(N,N)    ! OVERLAP MATRIX
       REAL(8)   ,INTENT(OUT):: E(N)      ! EIGENVALUES
       COMPLEX(8),INTENT(OUT):: VEC(N,N)  ! EIGENVECTORS
-      INTEGER               :: LDWORK
+      INTEGER               :: LDWORK,LWORK,LIWORK
       COMPLEX(8),ALLOCATABLE:: WORK(:)
       COMPLEX(8)            :: S1(N,N)
-      REAL(8)               :: RWORK(3*N-2)
+      REAL(8)   ,ALLOCATABLE:: HR(:,:),SR(:,:),DWORK(:)
+      INTEGER(4),ALLOCATABLE:: IWORK(:)
+      REAL(8)               :: RWORK(MAX(1,3*N-2)),DWORK_Q(1)
+      INTEGER(4)            :: IWORK_Q(1)
       INTEGER               :: INFO
       LOGICAL   ,PARAMETER  :: TTEST=.FALSE.
       REAL(8)               :: DEV
       INTEGER               :: I
       LOGICAL(4)            :: TGPUDONE
+      EXTERNAL DSYGVD
 !     **************************************************************************
 !
 !     ==========================================================================
@@ -2597,17 +2648,34 @@ INTEGER(4) :: I,J
 !     == CALL LAPACK ROUTINE                                                 ==
 !     ==========================================================================
       IF(.NOT.TGPUDONE) THEN
-        ! LAPACK ROUTINE OVERWRITES HAMILTONIAN WITH EIGENVECTORS
-        VEC=0.5D0*(H+TRANSPOSE(CONJG(H)))  
-        S1=S
-        !DO WORKSPACE QUERY
-        ALLOCATE(WORK(1))
-        LDWORK=-1
-        CALL ZHEGV(1,'V','U',N,VEC,N,S1,N,E,WORK,LDWORK,RWORK,INFO)
-        LDWORK=int(WORK(1))
-        DEALLOCATE(WORK)
-        ALLOCATE(WORK(LDWORK)) 
-        CALL ZHEGV(1,'V','U',N,VEC,N,S1,N,E,WORK,LDWORK,RWORK,INFO)
+        IF(MAXVAL(ABS(AIMAG(H))).EQ.0.D0.AND.MAXVAL(ABS(AIMAG(S))).EQ.0.D0) THEN
+          ALLOCATE(HR(N,N),SR(N,N))
+          HR=0.5D0*(REAL(H,KIND=8)+TRANSPOSE(REAL(H,KIND=8)))
+          SR=0.5D0*(REAL(S,KIND=8)+TRANSPOSE(REAL(S,KIND=8)))
+          LWORK=-1
+          LIWORK=-1
+          CALL DSYGVD(1,'V','U',N,HR,N,SR,N,E,DWORK_Q,LWORK,IWORK_Q,LIWORK,INFO)
+          LWORK=MAX(1,INT(DWORK_Q(1)))
+          LIWORK=MAX(1,IWORK_Q(1))
+          ALLOCATE(DWORK(LWORK),IWORK(LIWORK))
+          CALL DSYGVD(1,'V','U',N,HR,N,SR,N,E,DWORK,LWORK,IWORK,LIWORK,INFO)
+          DEALLOCATE(DWORK,IWORK)
+          IF(INFO.EQ.0) VEC=CMPLX(HR,0.D0,KIND=8)
+          DEALLOCATE(HR,SR)
+        ELSE
+          ! LAPACK ROUTINE OVERWRITES HAMILTONIAN WITH EIGENVECTORS
+          VEC=0.5D0*(H+TRANSPOSE(CONJG(H)))  
+          S1=S
+          !DO WORKSPACE QUERY
+          ALLOCATE(WORK(1))
+          LDWORK=-1
+          CALL ZHEGV(1,'V','U',N,VEC,N,S1,N,E,WORK,LDWORK,RWORK,INFO)
+          LDWORK=int(WORK(1))
+          DEALLOCATE(WORK)
+          ALLOCATE(WORK(LDWORK)) 
+          CALL ZHEGV(1,'V','U',N,VEC,N,S1,N,E,WORK,LDWORK,RWORK,INFO)
+          DEALLOCATE(WORK)
+        END IF
 !
 !       ========================================================================
 !       == ERROR MESSAGES                                                     ==
@@ -2687,10 +2755,13 @@ INTEGER(4) :: I,J
       INTEGER                      :: I
       INTEGER(4)                   :: LWORK,LRWORK,LIWORK,INFO
       COMPLEX(8),ALLOCATABLE       :: WORK(:)
-      REAL(8)   ,ALLOCATABLE       :: RWORK(:)
+      REAL(8)   ,ALLOCATABLE       :: RWORK(:),HR(:,:),SR(:,:),DWORK(:)
       INTEGER(4),ALLOCATABLE       :: IWORK(:)
+      REAL(8)                      :: DWORK_Q(1)
+      INTEGER(4)                   :: IWORK_Q(1)
       CHARACTER(1)                 :: JOBZ
       LOGICAL(4)                   :: TGPUDONE
+      EXTERNAL DSYGVD,ZHEGVD
 !     *********************************************************************
 !
 !     ========================================================================
@@ -2720,47 +2791,68 @@ INTEGER(4) :: I,J
 !     == CALL LAPACK ROUTINE                                                ==
 !     ========================================================================
       IF(.NOT.TGPUDONE) THEN
-        JOBZ='V' !COMPUTE EIGENVALUES AND EIGENVECTORS
+        IF(MAXVAL(ABS(AIMAG(H))).EQ.0.D0.AND.MAXVAL(ABS(AIMAG(S))).EQ.0.D0) THEN
+          ALLOCATE(HR(N,N),SR(N,N))
+          HR=0.5D0*(REAL(H,KIND=8)+TRANSPOSE(REAL(H,KIND=8)))
+          SR=0.5D0*(REAL(S,KIND=8)+TRANSPOSE(REAL(S,KIND=8)))
+          LWORK=-1
+          LIWORK=-1
+          CALL DSYGVD(1,'V','U',N,HR,N,SR,N,E,DWORK_Q,LWORK,IWORK_Q,LIWORK,INFO)
+          LWORK=MAX(1,INT(DWORK_Q(1)))
+          LIWORK=MAX(1,IWORK_Q(1))
+          ALLOCATE(DWORK(LWORK),IWORK(LIWORK))
+          CALL DSYGVD(1,'V','U',N,HR,N,SR,N,E,DWORK,LWORK,IWORK,LIWORK,INFO)
+          DEALLOCATE(DWORK,IWORK)
+          IF(INFO.EQ.0) VEC=CMPLX(HR,0.D0,KIND=8)
+          DEALLOCATE(HR,SR)
+          IF(INFO.NE.0)THEN
+            CALL ERROR$MSG('DSYGVD FAILED')
+            CALL ERROR$I4VAL('INFO',INFO)
+            CALL ERROR$STOP('LAPACK_ZHEGVD')
+          ENDIF
+        ELSE
+          JOBZ='V' !COMPUTE EIGENVALUES AND EIGENVECTORS
 
-        ! LAPACK ROUTINE OVERWRITES HAMILTONIAN WITH EIGENVECTORS
-        !VEC=0.5D0*(H+TRANSPOSE(CONJG(H)))  
-        VEC=H
-        S1=S
-        !DO WORKSPACE QUERY
-        LWORK=-1
-        LRWORK=-1
-        LIWORK=-1
-        ALLOCATE(WORK(1))
-        ALLOCATE(RWORK(1))
-        ALLOCATE(IWORK(1))
-        
-        CALL ZHEGVD(1,JOBZ,'U',N,VEC,N,S1,N,E,WORK,LWORK,RWORK,&
+          ! LAPACK ROUTINE OVERWRITES HAMILTONIAN WITH EIGENVECTORS
+          !VEC=0.5D0*(H+TRANSPOSE(CONJG(H)))  
+          VEC=H
+          S1=S
+          !DO WORKSPACE QUERY
+          LWORK=-1
+          LRWORK=-1
+          LIWORK=-1
+          ALLOCATE(WORK(1))
+          ALLOCATE(RWORK(1))
+          ALLOCATE(IWORK(1))
+          
+          CALL ZHEGVD(1,JOBZ,'U',N,VEC,N,S1,N,E,WORK,LWORK,RWORK,&
      &          LRWORK,IWORK,LIWORK,INFO)
-        IF(INFO.NE.0)THEN
-          CALL ERROR$MSG('ZHEGVD WORKSPACE QUERY FAILED')
-          CALL ERROR$I4VAL('INFO',INFO)
-          CALL ERROR$STOP('LAPACK_ZHEGVD')
-        ENDIF
-        LWORK=INT(WORK(1))
-        LRWORK=INT(RWORK(1))
-        LIWORK=INT(IWORK(1))
-        DEALLOCATE(WORK)
-        DEALLOCATE(RWORK)
-        DEALLOCATE(IWORK)
-        ALLOCATE(WORK(LWORK)) 
-        ALLOCATE(RWORK(LRWORK)) 
-        ALLOCATE(IWORK(LIWORK)) 
-        CALL ZHEGVD(1,JOBZ,'U',N,VEC,N,S1,N,E,WORK,LWORK,RWORK,&
+          IF(INFO.NE.0)THEN
+            CALL ERROR$MSG('ZHEGVD WORKSPACE QUERY FAILED')
+            CALL ERROR$I4VAL('INFO',INFO)
+            CALL ERROR$STOP('LAPACK_ZHEGVD')
+          ENDIF
+          LWORK=INT(WORK(1))
+          LRWORK=INT(RWORK(1))
+          LIWORK=INT(IWORK(1))
+          DEALLOCATE(WORK)
+          DEALLOCATE(RWORK)
+          DEALLOCATE(IWORK)
+          ALLOCATE(WORK(LWORK)) 
+          ALLOCATE(RWORK(LRWORK)) 
+          ALLOCATE(IWORK(LIWORK)) 
+          CALL ZHEGVD(1,JOBZ,'U',N,VEC,N,S1,N,E,WORK,LWORK,RWORK,&
      &                 LRWORK,IWORK,LIWORK,INFO)
-        DEALLOCATE(WORK)
-        DEALLOCATE(RWORK)
-        DEALLOCATE(IWORK)
+          DEALLOCATE(WORK)
+          DEALLOCATE(RWORK)
+          DEALLOCATE(IWORK)
 
-        IF(INFO.NE.0)THEN
-          CALL ERROR$MSG('ZHEGVD FAILED')
-          CALL ERROR$I4VAL('INFO',INFO)
-          CALL ERROR$STOP('LAPACK_ZHEGVD')
-        ENDIF
+          IF(INFO.NE.0)THEN
+            CALL ERROR$MSG('ZHEGVD FAILED')
+            CALL ERROR$I4VAL('INFO',INFO)
+            CALL ERROR$STOP('LAPACK_ZHEGVD')
+          ENDIF
+        END IF
         
 
         IF(INFO.LT.0) THEN
