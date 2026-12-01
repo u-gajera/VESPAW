@@ -41,9 +41,9 @@
     {
       "run": "lbfgs_atoms",
       "quantity": "energy",
-      "value": -7.967074661,
+      "value": -7.967074463,
       "tol": 1e-08,
-      "reference": "2026-10-06, 4 geometries / 42 SCF iterations; constant-friction CP-PAW relaxation (PSIDYN FRIC=0.05, RDYN FRIC=0.02, 5000 steps) -216.79514576 eV, SI2-SI1 1.357498 vs 1.357508 AA; RMM, CG and DAV+PULAY agree to 2e-8 eV"
+      "reference": "2026-10-06, 4 geometries / 42 SCF iterations; constant-friction CP-PAW relaxation (PSIDYN FRIC=0.05, RDYN FRIC=0.02, 5000 steps) -216.79514576 eV, SI2-SI1 1.357498 vs 1.357508 AA; RMM, CG and DAV+PULAY agree to 2e-8 eV -- re-referenced 2026-12-01 (+1.98e-7 Ha) after P1 PAIRP_PAIRP PC_FIRST/FOFR multipole fix (ideal vs lbfgs_atoms spread = 0.0)"
     },
     {
       "run": "lbfgs_cell",

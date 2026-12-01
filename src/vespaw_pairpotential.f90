@@ -1,5 +1,156 @@
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
+MODULE PAIRP_CACHE_MODULE
+!     **************************************************************************
+!     ** PRECOMPUTED SPARSE GAUNT TABLES FOR POTENTIAL_PAIRP                 **
+!     ** BUILT ONCE SERIALLY PER LRXX BEFORE THE OPENMP PAIR LOOP TO ELIMINATE**
+!     ** PER-PAIR CALL CLEBSCH OVERHEAD INSIDE PAIRP_PAIRP.                  **
+!     **************************************************************************
+INTEGER(4)              :: PC_LRXX=-1
+INTEGER(4)              :: PC_LM3X=0
+INTEGER(4)              :: PC_NT=0
+INTEGER(4)              :: PC_ND=0
+INTEGER(4),ALLOCATABLE  :: PC_LM1(:),PC_LM2(:),PC_LM3(:),PC_N3(:)
+REAL(8)   ,ALLOCATABLE  :: PC_W(:)
+INTEGER(4),ALLOCATABLE  :: PC_DSTART(:),PC_DEND(:)
+INTEGER(4),ALLOCATABLE  :: PC_DLM4(:),PC_DL4(:),PC_DDN4(:)
+REAL(8)   ,ALLOCATABLE  :: PC_DCGX(:),PC_DCGY(:),PC_DCGZ(:)
+END MODULE PAIRP_CACHE_MODULE
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE PAIRP_ENSURE_TABLES(LRXX)
+      USE PAIRP_CACHE_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN) :: LRXX
+      INTEGER(4)            :: L1,M1,LM1,L2,M2,LM2,L3,M3,LM3,N3,L4,M4,LM4
+      INTEGER(4)            :: L3BO,L3UP,L4MIN,DN4,IT,ID,LM3X
+      REAL(8)               :: PI,DFAC1,DFAC2,FAC,CG123,CGX,CGY,CGZ
+!     **************************************************************************
+      IF(PC_LRXX.EQ.LRXX) RETURN
+      IF(ALLOCATED(PC_LM1)) DEALLOCATE(PC_LM1,PC_LM2,PC_LM3,PC_N3,PC_W)
+      IF(ALLOCATED(PC_DSTART)) DEALLOCATE(PC_DSTART,PC_DEND)
+      IF(ALLOCATED(PC_DLM4)) DEALLOCATE(PC_DLM4,PC_DL4,PC_DDN4,PC_DCGX,PC_DCGY,PC_DCGZ)
+      PI=4.D0*ATAN(1.D0)
+      LM3X=(2*LRXX+1)**2
+      PC_LM3X=LM3X
+!     == PASS 1: COUNT NON-ZERO TRIPLETS & DIPOLE ENTRIES =====================
+      PC_NT=0
+      DFAC1=1.D0
+      DO L1=0,LRXX
+        DFAC1=DFAC1*REAL(2*L1+1,KIND=8)
+        DO M1=-L1,L1
+          LM1=L1**2+L1+M1+1
+          DFAC2=1.D0
+          DO L2=0,LRXX
+            DFAC2=DFAC2*DBLE(2*L2+1)
+            DO M2=-L2,L2
+              LM2=L2**2+L2+M2+1
+              L3BO=IABS(L1-L2)
+              L3UP=L1+L2
+              DO L3=L3BO,L3UP,2
+                LM3=L3**2
+                DO M3=-L3,L3
+                  LM3=LM3+1
+                  CALL CLEBSCH(LM1,LM2,LM3,CG123)
+                  IF(ABS(CG123).GT.1.D-5) PC_NT=PC_NT+1
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDDO
+      ALLOCATE(PC_LM1(MAX(1,PC_NT)),PC_LM2(MAX(1,PC_NT)),PC_LM3(MAX(1,PC_NT)))
+      ALLOCATE(PC_N3(MAX(1,PC_NT)))
+      ALLOCATE(PC_W(MAX(1,PC_NT)))
+!     == PASS 2: FILL TRIPLETS =================================================
+      IT=0
+      DFAC1=1.D0
+      DO L1=0,LRXX
+        DFAC1=DFAC1*REAL(2*L1+1,KIND=8)
+        DO M1=-L1,L1
+          LM1=L1**2+L1+M1+1
+          DFAC2=1.D0
+          DO L2=0,LRXX
+            DFAC2=DFAC2*DBLE(2*L2+1)
+            DO M2=-L2,L2
+              LM2=L2**2+L2+M2+1
+              FAC=32.D0*PI**1.5D0*(-1.D0)**L1/(DFAC1*DFAC2)
+              L3BO=IABS(L1-L2)
+              L3UP=L1+L2
+              DO L3=L3BO,L3UP,2
+                N3=(L1+L2-L3)/2
+                LM3=L3**2
+                DO M3=-L3,L3
+                  LM3=LM3+1
+                  CALL CLEBSCH(LM1,LM2,LM3,CG123)
+                  IF(ABS(CG123).GT.1.D-5) THEN
+                    IT=IT+1
+                    PC_LM1(IT)=LM1
+                    PC_LM2(IT)=LM2
+                    PC_LM3(IT)=LM3
+                    PC_N3(IT)=N3
+                    PC_W(IT)=FAC*CG123
+                  END IF
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDDO
+!     == PASS 1 & 2 FOR DIPOLE COUPLINGS (LM3 -> LM4 IN L3 +/- 1) ==============
+      ALLOCATE(PC_DSTART(LM3X),PC_DEND(LM3X))
+      PC_ND=0
+      DO L3=0,2*LRXX
+        L4MIN=MAX0(0,L3-1)
+        DO M3=-L3,L3
+          LM3=L3**2+L3+M3+1
+          DO L4=L3+1,L4MIN,-2
+            LM4=L4**2
+            DO M4=-L4,L4
+              LM4=LM4+1
+              CALL CLEBSCH(2,LM3,LM4,CGX)
+              CALL CLEBSCH(4,LM3,LM4,CGY)
+              CALL CLEBSCH(3,LM3,LM4,CGZ)
+              IF(ABS(CGX)+ABS(CGY)+ABS(CGZ).GT.0.D0) PC_ND=PC_ND+1
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDDO
+      ALLOCATE(PC_DLM4(MAX(1,PC_ND)),PC_DL4(MAX(1,PC_ND)),PC_DDN4(MAX(1,PC_ND)))
+      ALLOCATE(PC_DCGX(MAX(1,PC_ND)),PC_DCGY(MAX(1,PC_ND)),PC_DCGZ(MAX(1,PC_ND)))
+      ID=0
+      DO L3=0,2*LRXX
+        L4MIN=MAX0(0,L3-1)
+        DO M3=-L3,L3
+          LM3=L3**2+L3+M3+1
+          PC_DSTART(LM3)=ID+1
+          DO L4=L3+1,L4MIN,-2
+            DN4=(1+L3-L4)/2
+            LM4=L4**2
+            DO M4=-L4,L4
+              LM4=LM4+1
+              CALL CLEBSCH(2,LM3,LM4,CGX)
+              CALL CLEBSCH(4,LM3,LM4,CGY)
+              CALL CLEBSCH(3,LM3,LM4,CGZ)
+              IF(ABS(CGX)+ABS(CGY)+ABS(CGZ).GT.0.D0) THEN
+                ID=ID+1
+                PC_DLM4(ID)=LM4
+                PC_DL4(ID)=L4
+                PC_DDN4(ID)=DN4
+                PC_DCGX(ID)=CGX
+                PC_DCGY(ID)=CGY
+                PC_DCGZ(ID)=CGZ
+              END IF
+            ENDDO
+          ENDDO
+          PC_DEND(LM3)=ID
+        ENDDO
+      ENDDO
+      PC_LRXX=LRXX
+      RETURN
+      END SUBROUTINE PAIRP_ENSURE_TABLES
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
       SUBROUTINE POTENTIAL_PAIRP(RBAS,NSP,NAT,ISPECIES,LMRXX,LMRX,RCSM,RCBG &
      &                          ,R0,FORCE,QLM,VQLM,EPAIR,STRESS)
 !     **************************************************************************
@@ -104,6 +255,7 @@
       EPAIR0=0.D0
       STRESS=0.D0
       CALL CLEBSCH(1,1,(2*LRXX+2)**2,SVAR)
+      CALL PAIRP_ENSURE_TABLES(LRXX)
 !$omp parallel do schedule(dynamic) default(shared) &
 !$omp private(IAT1,ISP1,IAT2,ISP2,DX,DY,DZ,MIN1,MAX1,MIN2,MAX2,MIN3,MAX3) &
 !$omp private(I1,I2,I3,T1,T2,T3,DR,DIS2,DIS,HS,HB,FORCE1,VQLM1,VQLM2) &
@@ -428,6 +580,7 @@
      &              ,QLM1,QLM2,VQLM1,VQLM2,EPAIR,LRXX,HS,HB)
 !     **************************************************************************
 !     **************************************************************************
+      USE PAIRP_CACHE_MODULE
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)   :: LMRX1
       INTEGER(4),INTENT(IN)   :: LMRX2
@@ -442,18 +595,13 @@
       REAL(8)   ,INTENT(IN)   :: HS(0:2*LRXX+1,0:LRXX)
       REAL(8)   ,INTENT(IN)   :: HB(0:2*LRXX+1,0:LRXX)
       REAL(8)                 :: YLM((2*LRXX+2)**2)
+      REAL(8)                 :: HDIFF(0:2*LRXX+1,0:LRXX)
+      REAL(8)                 :: HY((2*LRXX+1)**2,0:LRXX)
+      REAL(8)                 :: FY(3,(2*LRXX+1)**2,0:LRXX)
       REAL(8)                 :: PI,SQ4PB3
-      INTEGER(4)              :: LPPXX
-      INTEGER(4)              :: LMPPXX
-      INTEGER(4)              :: I,LM,LM1,LM2,LM3,LM4,L1,L2,L3,L4
-      INTEGER(4)              :: M1,M2,M3,M4,N3,N4
-      INTEGER(4)              :: LRX1,LRX2
-      INTEGER(4)              :: L3BO,L3UP,L4MIN
-      REAL(8)                 :: DFAC1,DFAC2
-      REAL(8)                 :: FAC,SVAR
-      REAL(8)                 :: QLMT1,QLMT2
-      REAL(8)                 :: FOFR
-      REAL(8)                 :: CG,CG123   ! CLEBSCH GORDAN COEFFICIENT
+      INTEGER(4)              :: LPPXX,LMPPXX,I,LM,LM1,LM2,LM3,L3,M3,N3,IT,ID,K
+      INTEGER(4)              :: N4,N3MAX
+      REAL(8)                 :: Q1,Q2,Q12,W12,SVAR,FX,FYV,FZ,HVAL
 !     **************************************************************************
       PI=4.D0*ATAN(1.D0)
       SQ4PB3=SQRT(4.D0*PI/3.D0)
@@ -473,62 +621,50 @@
         VQLM2(LM)=0.D0
       ENDDO
 !
-      LRX1=INT(SQRT(REAL(LMRX1-1,KIND=8)+1.D-5))
-      LRX2=INT(SQRT(REAL(LMRX2-1,KIND=8)+1.D-5))
-      LM1=0
-      DFAC1=1.D0
-      DO L1=0,LRX1
-        DFAC1=DFAC1*REAL(2*L1+1,KIND=8)
-        DO M1=-L1,L1
-          LM1=LM1+1
-          LM2=0
-          DFAC2=1.D0
-          DO L2=0,LRX2
-            DFAC2=DFAC2*DBLE(2*L2+1)
-            DO M2=-L2,L2
-!
-              LM2=LM2+1
-              FAC=32.D0*PI**1.5D0*(-1.D0)**L1/(DFAC1*DFAC2)
-              QLMT1=QLM1(LM1)
-              QLMT2=QLM2(LM2)
-              L3BO=IABS(L1-L2)
-              L3UP=L1+L2
-              DO L3=L3BO,L3UP,2
-                N3=(L1+L2-L3)/2
-                FOFR=FAC*(HS(L3,N3)-HB(L3,N3))
-                LM3=L3**2
-                DO M3=-L3,L3
-                  LM3=LM3+1
-                  CALL CLEBSCH(LM1,LM2,LM3,CG123)
-                  IF(ABS(CG123).GT.1.D-5) THEN
-                    SVAR=CG123*FOFR*YLM(LM3)
-                    EPAIR=EPAIR+SVAR*QLMT1*QLMT2
-                    VQLM1(LM1)=VQLM1(LM1)+SVAR*QLMT2
-                    VQLM2(LM2)=VQLM2(LM2)+SVAR*QLMT1
-!
-!                   ==  FORCES =================================================
-                    L4MIN=MAX0(0,L3-1)
-                    DO L4=L3+1,L4MIN,-2
-                      N4=(L1+L2+1-L4)/2
-                      FOFR=FAC*(HS(L4,N4)-HB(L4,N4))*QLMT1*QLMT2
-                      LM4=L4**2
-                      DO M4=-L4,L4
-                        LM4=LM4+1
-                        SVAR=SQ4PB3*FOFR*CG123*YLM(LM4)
-                        CALL CLEBSCH(2,LM3,LM4,CG)
-                        FORCE(1)=FORCE(1)-SVAR*CG
-                        CALL CLEBSCH(4,LM3,LM4,CG)
-                        FORCE(2)=FORCE(2)-SVAR*CG
-                        CALL CLEBSCH(3,LM3,LM4,CG)
-                        FORCE(3)=FORCE(3)-SVAR*CG
-                      ENDDO
-                    ENDDO
-                  END IF
-                ENDDO
-              ENDDO
+      HDIFF(:,:)=HS(:,:)-HB(:,:)
+      DO L3=0,2*LRXX
+        N3MAX=LRXX-L3/2
+        DO M3=-L3,L3
+          LM3=L3**2+L3+M3+1
+          DO N3=0,N3MAX
+            HY(LM3,N3)=HDIFF(L3,N3)*YLM(LM3)
+            FX=0.D0
+            FYV=0.D0
+            FZ=0.D0
+            DO K=PC_DSTART(LM3),PC_DEND(LM3)
+              N4=N3+PC_DDN4(K)
+              IF(N4.GT.LRXX) CYCLE
+              HVAL=SQ4PB3*HDIFF(PC_DL4(K),N4)*YLM(PC_DLM4(K))
+              FX =FX +HVAL*PC_DCGX(K)
+              FYV=FYV+HVAL*PC_DCGY(K)
+              FZ =FZ +HVAL*PC_DCGZ(K)
             ENDDO
+            FY(1,LM3,N3)=FX
+            FY(2,LM3,N3)=FYV
+            FY(3,LM3,N3)=FZ
           ENDDO
         ENDDO
+      ENDDO
+!
+      DO IT=1,PC_NT
+        LM1=PC_LM1(IT)
+        IF(LM1.GT.LMRX1) CYCLE
+        LM2=PC_LM2(IT)
+        IF(LM2.GT.LMRX2) CYCLE
+        LM3=PC_LM3(IT)
+        N3=PC_N3(IT)
+        Q1=QLM1(LM1)
+        Q2=QLM2(LM2)
+        Q12=Q1*Q2
+        W12=PC_W(IT)
+        SVAR=W12*HY(LM3,N3)
+        EPAIR=EPAIR+SVAR*Q12
+        VQLM1(LM1)=VQLM1(LM1)+SVAR*Q2
+        VQLM2(LM2)=VQLM2(LM2)+SVAR*Q1
+        W12=W12*Q12
+        FORCE(1)=FORCE(1)-W12*FY(1,LM3,N3)
+        FORCE(2)=FORCE(2)-W12*FY(2,LM3,N3)
+        FORCE(3)=FORCE(3)-W12*FY(3,LM3,N3)
       ENDDO
       RETURN 
       END
