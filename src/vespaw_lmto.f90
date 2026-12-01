@@ -3491,11 +3491,15 @@ COMPLEX(8)  :: PHASE
 
             DO I=1,NPROAT(IAT1)
               DO J=1,NPROAT(IAT2)
-                IF(TINV) THEN
+                IF(TINV.AND.NBH.NE.NB) THEN
                   CSVAR22=(0.D0,0.D0)
                   DO IBH=1,NBH
                     F1=OCC(2*IBH-1,IKPT,ISPIN)
-                    F2=OCC(2*IBH,IKPT,ISPIN)
+                    IF(2*IBH.LE.NB) THEN
+                      F2=OCC(2*IBH,IKPT,ISPIN)
+                    ELSE
+                      F2=0.D0
+                    END IF
                     C1(:)=THIS%TBC_NEW(:,IBH,I0+I)
                     C2(:)=THIS%TBC_NEW(:,IBH,J0+J)*EIKR   ! EXP(-I*K*T)
                     DO JDIM=1,NDIM

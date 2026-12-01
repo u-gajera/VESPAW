@@ -2886,14 +2886,14 @@ END MODULE PLANEWAVE_MODULE
 !     ==  COMPLETE FOR SUPERWAVE FUNCTION INTERFACE                   ==
 !     ==================================================================
       IF(THIS%TSUPER) THEN
-        MAT(:,:)=2.D0*MAT(:,:)
+        MAT(:,:)=CMPLX(2.D0*REAL(MAT(:,:),KIND=8),0.D0,KIND=8)
         NGAMMA=THIS%NGAMMA
         IF(NGAMMA.NE.0) THEN
           DO I1=1,N1
             DO I2=1,N2
               DO IDIM=1,NDIM
                 MAT(I1,I2)=MAT(I1,I2) &
-     &                    -CONJG(F1(NGAMMA,IDIM,I1))*F2(NGAMMA,IDIM,I2)
+     &            -CMPLX(REAL(CONJG(F1(NGAMMA,IDIM,I1))*F2(NGAMMA,IDIM,I2),KIND=8),0.D0,KIND=8)
               ENDDO
             ENDDO
           ENDDO

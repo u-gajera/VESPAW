@@ -2132,6 +2132,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
       COMPLEX(8)      ,ALLOCATABLE:: PSIINV(:,:,:)
       COMPLEX(8)                  :: CSVAR1,CSVAR2
       LOGICAL(4)                  :: TINV
+      INTEGER(4)                  :: NGAMMA_GS
       REAL(8)                     :: NORM(NB)
       COMPLEX(8)                  :: XTWOBYTWO(2,2)
       INTEGER(4)      ,ALLOCATABLE:: SMAP(:)
@@ -2235,6 +2236,14 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
         DEALLOCATE(PSIINV)
         DEALLOCATE(X)
       ENDIF
+      IF(GSET%TSUPER) THEN
+        CALL PLANEWAVE$GETI4('NGAMMA',NGAMMA_GS)
+        IF(NGAMMA_GS.NE.0) THEN
+          DO I=1,NBH
+            PSI(NGAMMA_GS,1,I)=CMPLX(REAL(PSI(NGAMMA_GS,1,I),KIND=8),0.D0,KIND=8)
+          ENDDO
+        END IF
+      END IF
 ! 
 !     =================================================================
 !     ==                                                             ==

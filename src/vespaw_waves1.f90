@@ -5535,12 +5535,17 @@ RETURN
 !     ==================================================================
 !     ==  HPROJ = DH<P|PSI>*F                                         ==
 !     ==================================================================
-      IF(TINV) THEN
+      IF(TINV.AND.NBH.NE.NB) THEN
         DO IB=1,NBH
           IB1=2*IB-1       
           IB2=IB1+1
-          F1=0.5D0*(OCC(IB1)+OCC(IB2))
-          F2=0.5D0*(OCC(IB1)-OCC(IB2))
+          IF(IB2.LE.NB) THEN
+            F1=0.5D0*(OCC(IB1)+OCC(IB2))
+            F2=0.5D0*(OCC(IB1)-OCC(IB2))
+          ELSE
+            F1=0.5D0*OCC(IB1)
+            F2=0.5D0*OCC(IB1)
+          END IF
           DO LMN=1,LMNX
             DO IDIM=1,NDIM
               CSVAR=HTBC(IDIM,IB,LMN)
@@ -7332,9 +7337,11 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       COMPLEX(8)            :: CSVAR,CSVAR1,CSVAR2,CIL
       COMPLEX(8)            :: CWORK1(NGL)
       COMPLEX(8)            :: CWORK2(NGL)
-      REAL(8)               :: SVAR,SVAR1,SVAR2
+      REAL(8)               :: SVAR,SVAR1,SVAR2,GW
       REAL(8)               :: F(3)
       REAL(8)               :: S(6),SDIAG
+      LOGICAL(4)            :: TSUPER
+      INTEGER(4)            :: NGAMMA
       INTEGER(4)            :: LN,LMN,LM,L,M
       INTEGER(4)            :: IG,I,J,IJ
 !     ******************************************************************
@@ -7342,6 +7349,9 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       STRESS=0.D0
       S(:)=0.D0
       SDIAG=0.D0
+      CALL PLANEWAVE$GETL4('SUPER',TSUPER)
+      NGAMMA=0
+      IF(TSUPER) CALL PLANEWAVE$GETI4('NGAMMA',NGAMMA)
 !   
 !     ==================================================================
 !     ==  START THE LOOP                                              ==
@@ -7378,12 +7388,14 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
               CSVAR =CONJG(DEDPRO(IG,LMN))
               CSVAR1=CSVAR*CWORK1(IG)
               CSVAR2=CSVAR*CWORK2(IG)
-              SVAR  =REAL(CI*CSVAR1,KIND=8)*YLM(IG,LM)
+              GW=1.D0
+              IF(TSUPER.AND.IG.NE.NGAMMA) GW=2.D0
+              SVAR  =GW*REAL(CI*CSVAR1,KIND=8)*YLM(IG,LM)
               DO I=1,3
                 F(I)=F(I)+SVAR*GVEC(I,IG)
               ENDDO
-              SVAR1=REAL(CSVAR1,KIND=8)
-              SVAR2=REAL(CSVAR2,KIND=8)*YLM(IG,LM)
+              SVAR1=GW*REAL(CSVAR1,KIND=8)
+              SVAR2=GW*REAL(CSVAR2,KIND=8)*YLM(IG,LM)
               DO IJ=1,6
                 S(IJ)=S(IJ)-SVAR1*SYLM(IG,LM,IJ)-SVAR2*GIJ(IJ,IG)
               ENDDO
@@ -7391,7 +7403,9 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
             ENDDO
           ELSE
             DO IG=1,NGL
-              SVAR=REAL(CWORK1(IG)*CONJG(DEDPRO(IG,LMN)),KIND=8)*YLM(IG,LM)
+              GW=1.D0
+              IF(TSUPER.AND.IG.NE.NGAMMA) GW=2.D0
+              SVAR=GW*REAL(CWORK1(IG)*CONJG(DEDPRO(IG,LMN)),KIND=8)*YLM(IG,LM)
               DO I=1,3
                 F(I)=F(I)+SVAR*GVEC(I,IG)
               ENDDO
