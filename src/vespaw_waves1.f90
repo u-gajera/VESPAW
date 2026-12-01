@@ -2321,6 +2321,10 @@ END MODULE WAVES_MODULE
           IF(TSTRESS) STRESS=STRESS+STRESS1
           DEALLOCATE(FORCET)
         END IF
+        IF(TSTRESS.AND.LTSCANDELOC.AND.ALLOCATED(VTAU_W)) THEN
+          CALL WAVES$TAUSTRESS(NRL,NDIMD,VTAU_W,STRESS1)
+          STRESS=STRESS+STRESS1
+        END IF
 !WRITE(*,FMT='("PRO STRESS ",3F15.7)')STRESS1(1,:)
 !WRITE(*,FMT='("PRO STRESS ",3F15.7)')STRESS1(2,:)
 !WRITE(*,FMT='("PRO STRESS ",3F15.7)')STRESS1(3,:)
@@ -3226,6 +3230,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       IF(TTSCANDELOC) THEN
         ALLOCATE(TAU_V(NR1L_V*NR2*NR3,NDIMD))
         CALL WAVES_MAPPSITOPOT('PSITOPOT',NR1L,NR1L_V,NR2,NR3,NDIMD,TAU_W,TAU_V)
+        CALL SYMMETRY$RHO(NR1L_V*NR2*NR3,NDIMD,TAU_V)
         CALL POTENTIAL$SETTAU(NR1L_V*NR2*NR3,NDIMD,TAU_V)
         DEALLOCATE(TAU_V)
       END IF
@@ -4660,6 +4665,49 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
                               CALL TRACE$POP
       RETURN
       END SUBROUTINE WAVES$TAU
+!
+!     ..................................................................
+      SUBROUTINE WAVES$TAUSTRESS(NRL,NDIMD_,VTAU,STRESS)
+!     ******************************************************************
+!     **  ORBITAL-TAU CONTRIBUTION TO THE INTERSTITIAL META-GGA STRESS**
+!     **  TENSOR: -SUM_{N,K} F_{NK} INT V_TAU Re[(D_I PSI)*(D_J PSI)] **
+!     ******************************************************************
+      USE MPE_MODULE
+      USE WAVES_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)  :: NRL
+      INTEGER(4),INTENT(IN)  :: NDIMD_
+      REAL(8)   ,INTENT(IN)  :: VTAU(NRL,NDIMD_)
+      REAL(8)   ,INTENT(OUT) :: STRESS(3,3)
+      REAL(8)                :: STRESS1(3,3)
+      INTEGER(4)             :: IKPT,ISPIN,NBX
+      REAL(8)  ,ALLOCATABLE  :: OCC(:,:,:)
+!     ******************************************************************
+                              CALL TRACE$PUSH('WAVES$TAUSTRESS')
+                              CALL TIMING$CLOCKON('W:TAUSTRESS')
+      IF(NDIMD_.NE.NDIMD.OR.NRL.NE.MAP%NRL) THEN
+        CALL ERROR$MSG('ARRAY SIZE INCONSISTENT')
+        CALL ERROR$STOP('WAVES$TAUSTRESS')
+      END IF
+      CALL DYNOCC$GETI4('NB',NBX)
+      ALLOCATE(OCC(NBX,NKPTL,NSPIN))
+      CALL WAVES_DYNOCCGETR8A('OCC',NBX*NKPTL*NSPIN,OCC)
+      STRESS(:,:)=0.D0
+      DO IKPT=1,NKPTL
+        DO ISPIN=1,NSPIN
+          CALL WAVES_SELECTWV(IKPT,ISPIN)
+          CALL PLANEWAVE$SELECT(GSET%ID)
+          CALL WAVES_TAUSTRESS_KPT(GSET%NGL,MAP%NRL,NDIM,THIS%NB,THIS%NBH &
+     &              ,OCC(1,IKPT,ISPIN),VTAU(1,ISPIN),THIS%PSI0,STRESS1)
+          STRESS=STRESS+STRESS1
+        ENDDO
+      ENDDO
+      DEALLOCATE(OCC)
+      CALL MPE$COMBINE('MONOMER','+',STRESS)
+                              CALL TIMING$CLOCKOFF('W:TAUSTRESS')
+                              CALL TRACE$POP
+      RETURN
+      END SUBROUTINE WAVES$TAUSTRESS
 !
 !     ..................................................................
       SUBROUTINE WAVES$MOMENTS(NAT,LMRXX,NDIMD_,LMNXX,DENMAT,QLM)

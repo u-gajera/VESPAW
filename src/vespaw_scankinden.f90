@@ -240,3 +240,112 @@
                                CALL TRACE$POP
       RETURN
       END
+!
+!     ..................................................................
+      SUBROUTINE WAVES_TAUSTRESS_KPT(NGL,NRL,NDIM,NB,NBH,F,VTAU,PSIOFG,STRESS)
+!     ******************************************************************
+!     **  ORBITAL-TAU CONTRIBUTION TO +DE_XC/DEPSILON FOR ONE K-POINT **
+!     **  AND SPIN CHANNEL:                                           **
+!     **    STRESS(I,J) = - SUM_N F_N INT VTAU(R) *                   **
+!     **                    RE[ CONJG(D PSI_N/DX_I) * (D PSI_N/DX_J) ]**
+!     ******************************************************************
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)  :: NGL
+      INTEGER(4),INTENT(IN)  :: NRL
+      INTEGER(4),INTENT(IN)  :: NDIM
+      INTEGER(4),INTENT(IN)  :: NB
+      INTEGER(4),INTENT(IN)  :: NBH
+      REAL(8)   ,INTENT(IN)  :: F(NB)
+      REAL(8)   ,INTENT(IN)  :: VTAU(NRL)
+      COMPLEX(8),INTENT(IN)  :: PSIOFG(NGL,NDIM,NBH)
+      REAL(8)   ,INTENT(OUT) :: STRESS(3,3)
+      INTEGER(4),PARAMETER   :: NBBLK=16
+      COMPLEX(8),PARAMETER   :: CI=(0.D0,1.D0)
+      COMPLEX(8),ALLOCATABLE :: PSIOFG_D(:,:),PSIOFR_D(:,:,:)
+      REAL(8)   ,ALLOCATABLE :: GVEC(:,:)
+      LOGICAL(4)             :: TINV,TSUPER,TGPUDONE
+      INTEGER(4)             :: NR1,NR2,NR3
+      INTEGER(4)             :: IB1,IB2,NBACT,IB,IBLOC,IR,IDIR,IG
+      REAL(8)                :: CELLVOL,DV,F1,S6(6)
+      REAL(8)                :: S11,S12,S13,S22,S23,S33
+      REAL(8)                :: R1,I1,R2,I2,R3,I3
+      COMPLEX(8)             :: VDUMMY_C8(1)
+!     ******************************************************************
+                               CALL TRACE$PUSH('WAVES_TAUSTRESS_KPT')
+      STRESS(:,:)=0.D0
+      CALL PLANEWAVE$GETL4('TINV',TINV)
+      CALL PLANEWAVE$GETL4('SUPER',TSUPER)
+      IF(TINV.OR.TSUPER) THEN
+        CALL ERROR$MSG('TINV/TSUPER NOT SUPPORTED FOR META-GGA TAU STRESS')
+        CALL ERROR$STOP('WAVES_TAUSTRESS_KPT')
+      END IF
+      IF(NDIM.NE.1) THEN
+        CALL ERROR$MSG('ONLY NDIM=1 (COLLINEAR) IS SUPPORTED FOR META-GGA TAU STRESS')
+        CALL ERROR$I4VAL('NDIM',NDIM)
+        CALL ERROR$STOP('WAVES_TAUSTRESS_KPT')
+      END IF
+      IF(NBH.NE.NB) THEN
+        CALL ERROR$MSG('INCONSISTENT NUMBER OF BANDS')
+        CALL ERROR$STOP('WAVES_TAUSTRESS_KPT')
+      END IF
+      ALLOCATE(GVEC(3,NGL))
+      CALL PLANEWAVE$GETR8A('GVEC',3*NGL,GVEC)
+      CALL PLANEWAVE$GETI4('NR1',NR1)
+      CALL PLANEWAVE$GETI4('NR2',NR2)
+      CALL PLANEWAVE$GETI4('NR3',NR3)
+      CALL PLANEWAVE$GETR8('GWEIGHT',CELLVOL)
+      DV=CELLVOL/DBLE(NR1*NR2*NR3)
+      IF(VESPAW$GPU_ENABLED()) THEN
+        S6(:)=0.D0
+        VDUMMY_C8(1)=(0.D0,0.D0)
+        CALL PLANEWAVE$GPU_TAU_TRY(2,NGL,NDIM,NBH,NB,NRL,F,GVEC,VTAU &
+     &                            ,PSIOFG,S6,VDUMMY_C8,TGPUDONE)
+        IF(TGPUDONE) THEN
+          STRESS(1,1)=S6(1)*DV; STRESS(1,2)=S6(2)*DV; STRESS(1,3)=S6(3)*DV
+          STRESS(2,1)=S6(2)*DV; STRESS(2,2)=S6(4)*DV; STRESS(2,3)=S6(5)*DV
+          STRESS(3,1)=S6(3)*DV; STRESS(3,2)=S6(5)*DV; STRESS(3,3)=S6(6)*DV
+          DEALLOCATE(GVEC)
+                               CALL TRACE$POP
+          RETURN
+        END IF
+      END IF
+      ALLOCATE(PSIOFG_D(NGL,NBBLK),PSIOFR_D(NRL,NBBLK,3))
+      S11=0.D0; S12=0.D0; S13=0.D0; S22=0.D0; S23=0.D0; S33=0.D0
+      DO IB1=1,NB,NBBLK
+        IB2=MIN(NB,IB1+NBBLK-1)
+        NBACT=IB2-IB1+1
+        IF(ALL(F(IB1:IB2).EQ.0.D0)) CYCLE
+        DO IDIR=1,3
+          DO IBLOC=1,NBACT
+            IB=IB1+IBLOC-1
+            DO IG=1,NGL
+              PSIOFG_D(IG,IBLOC)=CI*GVEC(IDIR,IG)*PSIOFG(IG,1,IB)
+            ENDDO
+          ENDDO
+          CALL PLANEWAVE$FFT('GTOR',NBACT*NDIM,NGL,PSIOFG_D,NRL,PSIOFR_D(1,1,IDIR))
+        ENDDO
+        DO IBLOC=1,NBACT
+          IB=IB1+IBLOC-1
+          F1=F(IB)
+          IF(F1.EQ.0.D0) CYCLE
+          DO IR=1,NRL
+            R1=REAL(PSIOFR_D(IR,IBLOC,1),KIND=8); I1=AIMAG(PSIOFR_D(IR,IBLOC,1))
+            R2=REAL(PSIOFR_D(IR,IBLOC,2),KIND=8); I2=AIMAG(PSIOFR_D(IR,IBLOC,2))
+            R3=REAL(PSIOFR_D(IR,IBLOC,3),KIND=8); I3=AIMAG(PSIOFR_D(IR,IBLOC,3))
+            S11=S11-F1*VTAU(IR)*(R1*R1+I1*I1)
+            S12=S12-F1*VTAU(IR)*(R1*R2+I1*I2)
+            S13=S13-F1*VTAU(IR)*(R1*R3+I1*I3)
+            S22=S22-F1*VTAU(IR)*(R2*R2+I2*I2)
+            S23=S23-F1*VTAU(IR)*(R2*R3+I2*I3)
+            S33=S33-F1*VTAU(IR)*(R3*R3+I3*I3)
+          ENDDO
+        ENDDO
+      ENDDO
+      STRESS(1,1)=S11*DV; STRESS(1,2)=S12*DV; STRESS(1,3)=S13*DV
+      STRESS(2,1)=S12*DV; STRESS(2,2)=S22*DV; STRESS(2,3)=S23*DV
+      STRESS(3,1)=S13*DV; STRESS(3,2)=S23*DV; STRESS(3,3)=S33*DV
+      DEALLOCATE(GVEC,PSIOFG_D,PSIOFR_D)
+                               CALL TRACE$POP
+      RETURN
+      END

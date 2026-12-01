@@ -60,7 +60,7 @@ END MODULE NSPH_SCAN_MODULE
       REAL(8)                  :: COSTH(NTH),WTH(NTH)
       REAL(8)                  :: PI,DELTAPHI,PHI,SINTH
       REAL(8)                  :: XPT,YPT,ZPT,WEIGHT
-      INTEGER(4)                :: ITH,IPH,IQ,NQUAD,LM,L
+      INTEGER(4)                :: ITH,IPH,IQ,NQUAD,LM,L,NTHU,NPHU
       REAL(8)                    :: SVAL,DSX,DSY,DSZ
 !     ******************************************************************
       IF(TINI.AND.LX.LE.LXSAVE.AND.NTH.LE.NTHSAVE.AND.NPH.LE.NPHSAVE) RETURN
@@ -68,7 +68,13 @@ END MODULE NSPH_SCAN_MODULE
         DEALLOCATE(QUADX,QUADY,QUADZ,QUADW,QUADYLM,QUADDYLMX,QUADDYLMY,QUADDYLMZ)
       END IF
       LMX=(LX+1)**2
-      NQUAD=NTH*NPH
+      NTHU=NTH
+      NPHU=NPH
+      IF(TINI) THEN
+        NTHU=MAX(NTH,NTHSAVE)
+        NPHU=MAX(NPH,NPHSAVE)
+      END IF
+      NQUAD=NTHU*NPHU
       ALLOCATE(QUADX(NQUAD),QUADY(NQUAD),QUADZ(NQUAD),QUADW(NQUAD))
       ALLOCATE(QUADYLM(NQUAD,LMX),QUADDYLMX(NQUAD,LMX))
       ALLOCATE(QUADDYLMY(NQUAD,LMX),QUADDYLMZ(NQUAD,LMX))
@@ -78,12 +84,12 @@ END MODULE NSPH_SCAN_MODULE
       CALL SPHERICAL$YLMPOLYNOMIALS(LX,INDX,LMX,YLMPOL)
 !
       PI=4.D0*ATAN(1.D0)
-      CALL SCANTAU_GAULEG(-1.D0,1.D0,NTH,COSTH,WTH)
-      DELTAPHI=2.D0*PI/REAL(NPH,KIND=8)
+      CALL SCANTAU_GAULEG(-1.D0,1.D0,NTHU,COSTH,WTH)
+      DELTAPHI=2.D0*PI/REAL(NPHU,KIND=8)
       IQ=0
-      DO ITH=1,NTH
+      DO ITH=1,NTHU
         SINTH=SQRT(MAX(0.D0,1.D0-COSTH(ITH)**2))
-        DO IPH=1,NPH
+        DO IPH=1,NPHU
           IQ=IQ+1
           PHI=REAL(IPH-1,KIND=8)*DELTAPHI
           XPT=SINTH*COS(PHI); YPT=SINTH*SIN(PHI); ZPT=COSTH(ITH)
@@ -100,7 +106,7 @@ END MODULE NSPH_SCAN_MODULE
         ENDDO
       ENDDO
       DEALLOCATE(YLMPOL)
-      LXSAVE=LX; NTHSAVE=NTH; NPHSAVE=NPH
+      LXSAVE=LX; NTHSAVE=NTHU; NPHSAVE=NPHU
       TINI=.TRUE.
       RETURN
       END
@@ -167,7 +173,7 @@ END MODULE NSPH_SCAN_MODULE
 !     ******************************************************************
       LMX=(LX+1)**2
       CALL NSPH_SCAN_BUILDGRID(LX,NTH,NPH)
-      NQUAD=NTH*NPH
+      NQUAD=NTHSAVE*NPHSAVE
 !
       ARAD(:,:)=0.D0
       BANG(:,:)=0.D0
@@ -278,7 +284,7 @@ END MODULE NSPH_SCAN_MODULE
 !       == TAU POTENTIAL BY FD AT FIXED RHO,GRAD-RHO ====================
         DO IR=1,NR
           IF(RHOT(IR).LT.RHOMIN) CYCLE
-          DTAU(IR)=MAX(1.D-6*ABS(TAUT(IR)),1.D-10)
+          DTAU(IR)=MAX(1.D-6*ABS(TAUT(IR)),1.D-10*CTF*RHOT(IR)**(5.D0/3.D0),1.D-30)
           TAUP(IR)=TAUT(IR)+DTAU(IR)
           TAUM(IR)=TAUT(IR)-DTAU(IR)
           ALPHAP(IR)=MAX((TAUP(IR)-TAUW(IR))/MAX(TAUUNIF(IR),1.D-16),0.D0)
@@ -346,7 +352,12 @@ END MODULE NSPH_SCAN_MODULE
       DO LM=1,LMX
         AUX(:)=ARAD(:,LM)*R(:)**2
         CALL RADIAL$DERIVE(GID,NR,AUX,AUX2)
-        VXCOUT(:,LM)=VXCOUT(:,LM)-AUX2(:)/R(:)**2+BANG(:,LM)/R(:)
+        VXCOUT(2:,LM)=VXCOUT(2:,LM)-AUX2(2:)/R(2:)**2+BANG(2:,LM)/R(2:)
+        IF(R(1).LT.1.D-5) THEN
+          VXCOUT(1,LM)=VXCOUT(2,LM)
+        ELSE
+          VXCOUT(1,LM)=VXCOUT(1,LM)-AUX2(1)/R(1)**2+BANG(1,LM)/R(1)
+        END IF
       ENDDO
       CALL RADIAL$INTEGRAL(GID,NR,VCUT(:)*CUT(:)*R(:)**2,EXC)
       RETURN
@@ -424,11 +435,12 @@ END MODULE NSPH_SCAN_MODULE
       REAL(8)               :: ARAD(NR,(LX+1)**2),BANG(NR,(LX+1)**2)
       REAL(8)               :: AUX(NR),AUX2(NR)
       REAL(8)               :: DRHOT(NR,(LX+1)**2) ! RADIAL DERIVATIVES OF RHOT
-      REAL(8)               :: NUP,NDN,D,EP,EM,G2P,G2M
+      REAL(8)               :: NUP,NDN,D,EP,EM,G2P,G2M,CTF
 !     ******************************************************************
       LMX=(LX+1)**2
       CALL NSPH_SCAN_BUILDGRID(LX,NTH,NPH)
-      NQUAD=NTH*NPH
+      NQUAD=NTHSAVE*NPHSAVE
+      CTF=0.3D0*(3.D0*(4.D0*ATAN(1.D0))**2)**(2.D0/3.D0)
       CALL RADIAL$R(GID,NR,R)
       VT(:,:)=0.D0
       VS(:,:)=0.D0
@@ -480,7 +492,7 @@ END MODULE NSPH_SCAN_MODULE
           CALL SCAN_C_EDENS(NUP,NDN+D,G2(IR),TQ(IR),EP)
           CALL SCAN_C_EDENS(NUP,MAX(NDN-D,0.D0),G2(IR),TQ(IR),EM)
           VDNQ(IR)=(EP-EM)/(NDN+D-MAX(NDN-D,0.D0))
-          D=MAX(1.D-6*ABS(TQ(IR)),1.D-10)
+          D=MAX(1.D-6*ABS(TQ(IR)),1.D-10*CTF*NT(IR)**(5.D0/3.D0),1.D-30)
           CALL SCAN_C_EDENS(NUP,NDN,G2(IR),TQ(IR)+D,EP)
           CALL SCAN_C_EDENS(NUP,NDN,G2(IR),TQ(IR)-D,EM)
           VTQ(IR)=(EP-EM)/(2.D0*D)
@@ -513,7 +525,12 @@ END MODULE NSPH_SCAN_MODULE
         VTAUT(:,LM)=VTAUT(:,LM)*CUT(:)
         AUX(:)=ARAD(:,LM)*R(:)**2
         CALL RADIAL$DERIVE(GID,NR,AUX,AUX2)
-        VT(:,LM)=VT(:,LM)-AUX2(:)/R(:)**2+BANG(:,LM)/R(:)
+        VT(2:,LM)=VT(2:,LM)-AUX2(2:)/R(2:)**2+BANG(2:,LM)/R(2:)
+        IF(R(1).LT.1.D-5) THEN
+          VT(1,LM)=VT(2,LM)
+        ELSE
+          VT(1,LM)=VT(1,LM)-AUX2(1)/R(1)**2+BANG(1,LM)/R(1)
+        END IF
       ENDDO
       CALL RADIAL$INTEGRAL(GID,NR,VCUT(:)*CUT(:)*R(:)**2,EXC)
       RETURN
@@ -645,7 +662,7 @@ END MODULE NSPH_SCAN_MODULE
       DO IQ=1,NQ
         RHAT=(/QUADX(IQ),QUADY(IQ),QUADZ(IQ)/)
         DO IR=1,NR
-          IF(R(IR).LT.1.D-8) CYCLE
+          IF(R(IR).LE.1.D-8) CYCLE
           IF(RQ(IR,IQ,1).LE.RHOMIN) CYCLE
           G1=DRQ(IR,IQ,1)*RHAT+(/GXQ(IR,IQ,1),GYQ(IR,IQ,1),GZQ(IR,IQ,1)/)*RINV(IR)
           IF(NSPIN.EQ.2) G2=DRQ(IR,IQ,2)*RHAT &
@@ -693,7 +710,7 @@ END MODULE NSPH_SCAN_MODULE
         END IF
       ENDDO
 !     == THE ORIGIN (IF ON THE GRID) TAKES THE VALUE OF THE NEXT POINT =
-      IF(R(1).LT.1.D-8) VXC(1,:,:)=VXC(2,:,:)
+      IF(R(1).LE.1.D-8) VXC(1,:,:)=VXC(2,:,:)
       WORK=EOFR*R**2
       CALL RADIAL$INTEGRAL(GID,NR,WORK,EXC)
       DEALLOCATE(DRHO,Y,DX,DY,DZ,RQ,DRQ,GXQ,GYQ,GZQ,VQ,AR,AX,AY,AZ)
