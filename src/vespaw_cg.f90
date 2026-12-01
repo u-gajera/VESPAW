@@ -129,7 +129,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
 !           == G/-G RECONSTRUCTION NEEDED) BEFORE HANDING BACK TO WAVES$ETOT==
             ALLOCATE(PSIU(NGL,NDIM,NB))
             ALLOCATE(PROJU(NDIM,NB,NPRO))
-            TREALSUB=(NB.NE.NBH)
+            TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
                PSIU=THIS%PSI0
             ELSE
@@ -747,7 +747,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
 !           == ARRAYS, REPACK BEFORE RETURNING.                            ==
             ALLOCATE(PSIU(NGL,NDIM,NB))
             ALLOCATE(PROJU(NDIM,NB,NPRO))
-            TREALSUB=(NB.NE.NBH)
+            TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
                PSIU=THIS%PSI0
             ELSE
@@ -1257,7 +1257,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
             CALL ATOMLIST$GETR8A('R(0)',0,3*NAT,R0)
             ALLOCATE(PSIU(NGL,NDIM,NB))
             ALLOCATE(PROJU(NDIM,NB,NPRO))
-            TREALSUB=(NB.NE.NBH)
+            TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
                PSIU=THIS%PSI0
             ELSE
@@ -1659,7 +1659,7 @@ END MODULE EDFTVAR_MODULE
             ALLOCATE(SMAT(NB,NB))
             ALLOCATE(UMAT(NB,NB))
             ALLOCATE(EVAL(NB))
-            TREALSUB=(NB.NE.NBH)
+            TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
               PSIU=THIS%PSI0
             ELSE
@@ -1801,7 +1801,7 @@ END MODULE EDFTVAR_MODULE
           NGL=GSET%NGL
           NBH=THIS%NBH
           NB=THIS%NB
-          TREAL=(NB.NE.NBH)
+          TREAL=(NB.NE.NBH).OR.GSET%TSUPER
           ALLOCATE(R0(3,NAT))
           CALL ATOMLIST$GETR8A('R(0)',0,3*NAT,R0)
           ALLOCATE(PSIU(NGL,NDIM,NB))
@@ -2889,7 +2889,7 @@ END MODULE EDFTVAR_MODULE
 !           == ARRAYS, REPACK BEFORE RETURNING.                            ==
             ALLOCATE(PSIU(NGL,NDIM,NB))
             ALLOCATE(PROJU(NDIM,NB,NPRO))
-            TREALSUB=(NB.NE.NBH)
+            TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
                PSIU=THIS%PSI0
             ELSE
