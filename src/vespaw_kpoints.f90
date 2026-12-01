@@ -694,7 +694,7 @@ END MODULE SYMMETRY_MODULE
 !     ...1.........2.........3.........4.........5.........6.........7.........8
       SUBROUTINE SYMMETRY_FFT3D(DIR,NR,F)
 !     **************************************************************************
-!     **  3-D FFT OF A FULL GRID BY 1-D PASSES (LIB_FFTW3 CONVENTIONS):        **
+!     **  3-D FFT OF A FULL GRID BY 1-D PASSES (LIB$FFTC8 CONVENTIONS):        **
 !     **  'GTOR': F(R)=SUM_G F(G)EXP(+IGR); 'RTOG': F(G)=1/N SUM_R F(R)EXP(-IGR)**
 !     **************************************************************************
       IMPLICIT NONE
@@ -707,14 +707,14 @@ END MODULE SYMMETRY_MODULE
       ALLOCATE(X(NR(1),NR(2)),Y(NR(1),NR(2)))
       DO I3=1,NR(3)
         X=F(:,:,I3)
-        CALL LIB_FFTW3(DIR,NR(1),NR(2),X,Y)
+        CALL LIB$FFTC8(DIR,NR(1),NR(2),X,Y)
         F(:,:,I3)=Y
       ENDDO
       DEALLOCATE(X,Y)
       ALLOCATE(X(NR(2),NR(1)),Y(NR(2),NR(1)))
       DO I3=1,NR(3)
         X=TRANSPOSE(F(:,:,I3))
-        CALL LIB_FFTW3(DIR,NR(2),NR(1),X,Y)
+        CALL LIB$FFTC8(DIR,NR(2),NR(1),X,Y)
         F(:,:,I3)=TRANSPOSE(Y)
       ENDDO
       DEALLOCATE(X,Y)
@@ -723,7 +723,7 @@ END MODULE SYMMETRY_MODULE
         DO I1=1,NR(1)
           X(:,I1)=F(I1,I2,:)
         ENDDO
-        CALL LIB_FFTW3(DIR,NR(3),NR(1),X,Y)
+        CALL LIB$FFTC8(DIR,NR(3),NR(1),X,Y)
         DO I1=1,NR(1)
           F(I1,I2,:)=Y(:,I1)
         ENDDO

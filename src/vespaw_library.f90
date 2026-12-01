@@ -2932,6 +2932,7 @@ INTEGER(4) :: I,J
 !     ******************************************************************
 !     **  MATRIX MULTPLICATION   A*B=C                                **
 !     ******************************************************************
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: N
       INTEGER(4),INTENT(IN) :: M
@@ -2942,7 +2943,12 @@ INTEGER(4) :: I,J
       CHARACTER(8),PARAMETER:: LIB='ESSL'
       COMPLEX(8)  ,PARAMETER:: ONE=(1.D0,0.D0)
       COMPLEX(8)  ,PARAMETER:: ZERO=(0.D0,0.D0)
+      LOGICAL(4)            :: TGPUDONE
 !     ******************************************************************
+      IF(VESPAW$GPU_ENABLED()) THEN
+        CALL VESPAW$GPU_ZGEMM('N','N',N,L,M,ONE,A,N,B,M,ZERO,C,N,TGPUDONE)
+        IF(TGPUDONE) RETURN
+      END IF
 #IF DEFINED(CPPVAR_BLAS_ESSL)
       CALL ZGEMUL(A,N,'N',B,M,'N',C,N,N,M,L)
 !#ELIF DEFINED(CPPVAR_BLAS_ATLAS)
@@ -2962,6 +2968,7 @@ INTEGER(4) :: I,J
 !     **  C=C+MATMUL(A,B)                                             **
 !     **  FOR TID=.TRUE., A AND C MAY USE IDENTICAL STORAGE           **
 !     ******************************************************************
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       LOGICAL(4),INTENT(IN)   :: TID
       INTEGER(4),INTENT(IN)   :: N
@@ -2973,7 +2980,13 @@ INTEGER(4) :: I,J
       COMPLEX(8)              :: SUM
       COMPLEX(8),ALLOCATABLE  :: WORK(:,:)
       INTEGER(4)              :: I,J,K
+      COMPLEX(8),PARAMETER    :: ONE=(1.D0,0.D0)
+      LOGICAL(4)              :: TGPUDONE
 !     ******************************************************************
+      IF(VESPAW$GPU_ENABLED()) THEN
+        CALL VESPAW$GPU_ZGEMM('N','N',N,L,M,ONE,A,N,B,M,ONE,C,N,TGPUDONE)
+        IF(TGPUDONE) RETURN
+      END IF
       IF(TID) THEN
         ALLOCATE(WORK(N,M))
         WORK=A
@@ -3287,6 +3300,7 @@ INTEGER(4) :: I,J
 !     **      FFTW IS NOT AVAILABLE                                           **
 !     **                                                                      **
 !     **************************************************************************
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_FFT_1D
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN) :: DIR !'GTOR' OR 'RTOG'
       INTEGER(4)  ,INTENT(IN) :: LEN
@@ -3295,7 +3309,14 @@ INTEGER(4) :: I,J
 !     == FFTW_DESTROY_INPUT, SO X MAY BE OVERWRITTEN DURING THE TRANSFORM ==
       COMPLEX(8)  ,INTENT(INOUT) :: X(LEN,NFFT)
       COMPLEX(8)  ,INTENT(OUT):: Y(LEN,NFFT)
+      LOGICAL(4)              :: TGPUDONE
 !     **************************************************************************
+#IF DEFINED(CPPVAR_GPU_CUDA)
+      IF(VESPAW$GPU_ENABLED()) THEN
+        CALL VESPAW$GPU_FFT_1D(DIR,LEN,NFFT,X,Y,TGPUDONE)
+        IF(TGPUDONE) RETURN
+      END IF
+#ENDIF
 #IF DEFINED(CPPVAR_FFT_CUFFT)
 !     == LIB_CUFFT's X/Y DUMMIES CARRY THE TARGET ATTRIBUTE (NEEDED FOR
 !     == C_LOC), WHICH REQUIRES AN EXPLICIT INTERFACE AT THE CALL SITE.
@@ -3352,23 +3373,19 @@ INTEGER(4) :: I,J
       INTEGER(4)  ,INTENT(IN)    :: IOFF
       COMPLEX(8)  ,INTENT(INOUT) :: X(*)
       INTEGER(4)                 :: IFFT,IR1L,BASE
+      LOGICAL(4)                 :: TGPUDONE
 !     **************************************************************************
       IF(LEN.LE.0.OR.NSLAB.LE.0.OR.NR1L.LE.0.OR.NFFT.LE.0) RETURN
+#IF DEFINED(CPPVAR_GPU_CUDA)
+      IF(VESPAW$GPU_ENABLED()) THEN
+        CALL VESPAW$GPU_FFT_SLABS(DIR,LEN,NSLAB,NR1L,STRIDE_R1 &
+     &                           ,NFFT,STRIDE_FFT,IOFF,X,TGPUDONE)
+        IF(TGPUDONE) RETURN
+      END IF
+#ENDIF
 #IF DEFINED(CPPVAR_FFT_FFTW3)
       CALL LIB_FFTW3_SLABS(DIR,LEN,NSLAB,NR1L,STRIDE_R1 &
      &                    ,NFFT,STRIDE_FFT,IOFF,X)
-#ELIF DEFINED(CPPVAR_FFT_CUFFT)
-      IF(VESPAW$GPU_ENABLED()) THEN
-        CALL VESPAW$GPU_FFT_SLABS(DIR,LEN,NSLAB,NR1L,STRIDE_R1 &
-     &                           ,NFFT,STRIDE_FFT,IOFF,X)
-      ELSE
-        DO IFFT=1,NFFT
-          DO IR1L=1,NR1L
-            BASE=IOFF+(IFFT-1)*STRIDE_FFT+(IR1L-1)*STRIDE_R1
-            CALL LIB$FFTC8(DIR,LEN,NSLAB,X(BASE+1),X(BASE+1))
-          END DO
-        END DO
-      END IF
 #ELSE
       DO IFFT=1,NFFT
         DO IR1L=1,NR1L
@@ -3390,12 +3407,20 @@ INTEGER(4) :: I,J
 !     **    USES THE 3D FFTW ROUTINES                                         **
 !     **                                        CLEMENS FOERST, 2001          **
 !     **************************************************************************
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_FFT_3D
       IMPLICIT NONE
       CHARACTER(4)            :: DIR !'GTOR' OR 'RTOG'
       INTEGER(4)              :: N1,N2,N3
       COMPLEX(8)              :: X(N1,N2,N3)
       COMPLEX(8)              :: Y(N1,N2,N3)
+      LOGICAL(4)              :: TGPUDONE
 !     **************************************************************************
+#IF DEFINED(CPPVAR_GPU_CUDA)
+      IF(VESPAW$GPU_ENABLED()) THEN
+        CALL VESPAW$GPU_FFT_3D(DIR,N1,N2,N3,1,X,Y,TGPUDONE)
+        IF(TGPUDONE) RETURN
+      END IF
+#ENDIF
 #IF DEFINED(CPPVAR_FFT_CUFFT)
 !     == LIB_3DFFTCUFFT's X/Y DUMMIES CARRY THE TARGET ATTRIBUTE (NEEDED FOR
 !     == C_LOC), WHICH REQUIRES AN EXPLICIT INTERFACE AT THE CALL SITE.
@@ -4143,6 +4168,7 @@ INTEGER(4) :: I,J
       INTEGER(C_INT)             :: ISTAT
       INTEGER(C_INT)             :: NARR(1)
       REAL(8)                    :: SCALE
+      LOGICAL(4)                 :: TGPUDONE
 !     **************************************************************************
       IF(DIR.NE.'GTOR'.AND.DIR.NE.'RTOG') THEN
         CALL ERROR$MSG('DIRECTION ID NOT RECOGNIZED')
@@ -4151,8 +4177,8 @@ INTEGER(4) :: I,J
         CALL ERROR$STOP('LIB_CUFFT')
       END IF
       IF(VESPAW$GPU_ENABLED()) THEN
-        CALL VESPAW$GPU_FFT_1D(DIR,LEN,NFFT,X,Y)
-        RETURN
+        CALL VESPAW$GPU_FFT_1D(DIR,LEN,NFFT,X,Y,TGPUDONE)
+        IF(TGPUDONE) RETURN
       END IF
 !
 !     ==========================================================================
@@ -4236,6 +4262,7 @@ INTEGER(4) :: I,J
       INTEGER(C_INT)             :: NARR(3)
       INTEGER(C_INT)             :: DIRECTION
       REAL(8)                    :: SCALE
+      LOGICAL(4)                 :: TGPUDONE
 !     **************************************************************************
       IF(DIR.NE.'RTOG'.AND.DIR.NE.'GTOR') THEN
         CALL ERROR$MSG('DIRECTION ID NOT RECOGNIZED')
@@ -4244,8 +4271,8 @@ INTEGER(4) :: I,J
         CALL ERROR$STOP('LIB_3DFFTCUFFT')
       END IF
       IF(VESPAW$GPU_ENABLED()) THEN
-        CALL VESPAW$GPU_FFT_3D(DIR,N1,N2,N3,1,X,Y)
-        RETURN
+        CALL VESPAW$GPU_FFT_3D(DIR,N1,N2,N3,1,X,Y,TGPUDONE)
+        IF(TGPUDONE) RETURN
       END IF
       IF(DIR.EQ.'RTOG') THEN
         DIRECTION=CUFFT_FORWARD
