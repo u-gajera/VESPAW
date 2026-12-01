@@ -157,17 +157,22 @@ END MODULE DYNOCC_MODULE
        REAL(8)   ,INTENT(OUT):: DX    
        LOGICAL(4),SAVE       :: TNEW=.TRUE.
        REAL(8)   ,SAVE       :: PI
-       REAL(8)               :: DFDX
+       REAL(8)               :: DFDX,ARG
 !      *****************************************************************
        IF(TNEW) THEN
          PI=4.D0*ATAN(1.D0)
          TNEW=.FALSE.
        END IF
 !      *****************************************************************
-       X=ACOS(1.D0-2.D0*F)/PI
+       ARG=MAX(-1.D0,MIN(1.D0,1.D0-2.D0*F))
+       X=ACOS(ARG)/PI
 !      == 0<X<1  =========================================================
        DFDX=0.5D0*PI*SIN(PI*X)
-       DX=1.D0/DFDX
+       IF(ABS(DFDX).GT.1.D-15) THEN
+         DX=1.D0/DFDX
+       ELSE
+         DX=0.D0
+       END IF
        RETURN
        END 
 !
@@ -214,14 +219,8 @@ END MODULE DYNOCC_MODULE
 !      =================================================================
 !      == FOLD X BACK INTO THE INTERVAL [0,1]                         ==
 !      =================================================================
-       X1=X
-       IF(X1.LT.-0.5D0.OR.X1.GT.1.5D0) THEN
-         IF(X1.LT.0) THEN
-           X1=X1+2*NINT(0.5D0*X1)+2.D0
-         END IF
-         X1=X1-2.D0*INT(0.5D0*X1)
-         IF(X1.GT.1.D0) X1=2.D0-X1
-       END IF
+       X1=MODULO(X,2.D0)
+       IF(X1.GT.1.D0) X1=2.D0-X1
 !
 !      =================================================================
 !      == NOW DETERMINE ENTROPY                                       ==
@@ -1698,7 +1697,7 @@ END MODULE DYNOCC_MODULE
        ELSE
          EPOT=EPOT-TOTPOT*(Q0-SUMOFZ)
        END IF
-       IF(.NOT.TFIXSPIN) THEN
+       IF(TFIXSPIN) THEN
          EPOT=EPOT-SPINPOT*(S0-SPINCHA)
        ELSE
          EPOT=EPOT-SPINPOT*S0
@@ -2011,10 +2010,10 @@ END IF
 !            == NOTE, THAT THIS IS NOT THE EULER LAGRANGE EQUATION   ==
 !            == THEREFORE THE MINUS SIGN IN THE FOLLOWING LINE       ==
              IF(TMPSIDOT2) FORCE=FORCE-MPSIDOT2(IB,IKPT,ISPIN)*DOCCDX
-!            == FORCE FROM ENTROPY TERM (-TS) =========================
+!            == FORCE FROM ENTROPY TERM (-TS): -D(-TS)/DX = +T DS/DX ====
              CALL DYNOCC_SOFX(X0(IB,IKPT,ISPIN),SVAR,DSVAR)
              EPOT=EPOT-FMAX*WKPT(IKPT)*TEMP*SVAR
-             FORCE=FORCE-TEMP*DSVAR
+             FORCE=FORCE+TEMP*DSVAR
              FX(IB,IKPT,ISPIN)=FORCE
            ENDDO
          ENDDO
@@ -2092,10 +2091,8 @@ END IF
            SPINPOT=SPINPOT-(-S1*(Q0-TOTCHA)+Q1*(S0-SPINCHA))/(Q1**2-S1**2)
          ELSE IF(TFIXTOT.AND.(.NOT.TFIXSPIN)) THEN
            TOTPOT=TOTPOT+(TOTCHA-Q0)/Q1
-           SPINPOT=0.D0
          ELSE IF((.NOT.TFIXTOT).AND.TFIXSPIN) THEN
-           SPINPOT=SPINPOT+(SPINCHA-S0)/S1
-           TOTPOT=0.D0
+           SPINPOT=SPINPOT+(SPINCHA-S0)/Q1
          END IF
        ENDDO
        IF(.NOT.TCONV) THEN
@@ -2194,13 +2191,13 @@ END IF
              Q0=0.5D0*(TOTCHA+SIGMA*SPINCHA)
              CALL BRILLOUIN$DOS(NB,NKPT,WORK1(1:NB,:),WORK2(:NB,:),Q0,V0)
              TOTPOT=TOTPOT+0.5D0*V0
-             SPINPOT=SPINPOT-0.5D0*SIGMA*V0
+             SPINPOT=SPINPOT+0.5D0*SIGMA*V0
              WGHT(:,:,ISPIN)=FMAX*WORK2(:NB,:)
            ENDDO
 !
          ELSE IF(TFIXTOT.AND..NOT.TFIXSPIN) THEN
-           WORK1(1:NB,:)     =EPSILON(:,:,1)+0.5D0*SPINPOT
-           WORK1(NB+1:2*NB,:)=EPSILON(:,:,2)-0.5D0*SPINPOT
+           WORK1(1:NB,:)     =EPSILON(:,:,1)-SPINPOT
+           WORK1(NB+1:2*NB,:)=EPSILON(:,:,2)+SPINPOT
            CALL BRILLOUIN$DOS(NB*NSPIN,NKPT,WORK1,WORK2,TOTCHA,TOTPOT)
            WGHT(:,:,1)=WORK2(1:NB,:)
            WGHT(:,:,2)=WORK2(NB+1:2*NB,:)
@@ -2271,9 +2268,9 @@ END IF
 !      ==  ADJUST TOTCHA AND SPINCHA                                  ==
 !      =================================================================
        CALL DYNOCC_FOFX(X0(IB_,IKPT_,ISPIN_),SVAR,DSVAR)
-       TOTCHA=TOTCHA+OCC_-SVAR*FMAX
+       TOTCHA=TOTCHA+(OCC_-SVAR*FMAX)*WKPT(IKPT_)
        IF(NSPIN.EQ.2) THEN
-         SPINCHA=SPINCHA+(OCC_-SVAR*FMAX)*DBLE(3-2*ISPIN_)
+         SPINCHA=SPINCHA+(OCC_-SVAR*FMAX)*WKPT(IKPT_)*DBLE(3-2*ISPIN_)
        END IF
 !
 !      =================================================================
@@ -2368,10 +2365,10 @@ END IF
        REAL(8)                  :: SVAR
        INTEGER(4)               :: IB,IKPT,ISPIN
        INTEGER(4)               :: ISPINDEG
-       REAL(8)                  :: EMERMN
+       REAL(8)                  :: EMERMN,MU_SPIN(2)
        REAL(8)                  :: SIGMA
        REAL(8)                  :: DSVAR
-       REAL(8)                  :: WORK(NB,NKPT)
+       REAL(8)                  :: WORK3(NB,NKPT,2)
 !      *****************************************************************
                                   CALL TRACE$PUSH('DYNOCC_INIOCCBYENERGY')
        X0(:,:,:)=0.D0
@@ -2390,16 +2387,16 @@ END IF
                SIGMA=DBLE(3-2*ISPIN)
                CALL DYNOCC_MERMIN(NB,NKPT,1 &
      &            ,0.5D0*(TOTCHA+SIGMA*SPINCHA),ISPINDEG,TEMP &
-     &            ,WKPT,EPSILON(:,:,ISPIN),X0(:,:,ISPIN),TOTPOT,EMERMN)
+     &            ,WKPT,EPSILON(:,:,ISPIN),X0(:,:,ISPIN),MU_SPIN(ISPIN),EMERMN)
              ENDDO
+             TOTPOT =0.5D0*(MU_SPIN(1)+MU_SPIN(2))
+             SPINPOT=0.5D0*(MU_SPIN(1)-MU_SPIN(2))
            ELSE 
-             DO ISPIN=1,NSPIN
-               SIGMA=DBLE(3-2*ISPIN)
-               WORK(:,:)=EPSILON(:,:,ISPIN)+SPINPOT*SIGMA
-               CALL DYNOCC_MERMIN(NB,NKPT,1 &
-     &           ,0.5D0*(TOTCHA+SIGMA*SPINCHA),ISPINDEG,TEMP &
-     &           ,WKPT,WORK(:,:),X0(:,:,ISPIN),TOTPOT,EMERMN)
-             ENDDO
+             WORK3(:,:,1)=EPSILON(:,:,1)-SPINPOT
+             WORK3(:,:,2)=EPSILON(:,:,2)+SPINPOT
+             CALL DYNOCC_MERMIN(NB,NKPT,2 &
+     &         ,TOTCHA,ISPINDEG,TEMP &
+     &         ,WKPT,WORK3,X0,TOTPOT,EMERMN)
            END IF
          ELSE
            CALL ERROR$MSG('NSPIN MUST BE EITHER 1  OR 2')
@@ -2415,15 +2412,15 @@ END IF
                  IF(ABS(SVAR).LT.55.D0) THEN
                    X0(IB,IKPT,ISPIN)=1.D0/(1.D0+EXP(SVAR))
                  ELSE
-                   X0(IB,IKPT,ISPIN)=0.5D0*(1.D0+DSIGN(1.D0,SVAR))
+                   X0(IB,IKPT,ISPIN)=0.5D0*(1.D0-DSIGN(1.D0,SVAR))
                  END IF
                ENDDO
              ENDDO
            ENDDO
-           X0(:,:,:)=X0(:,:,:)*2.D0/DBLE(NSPIN)
+           X0(:,:,:)=X0(:,:,:)*FMAX
          ELSE 
-           CALL DYNOCC_MERMIN(NB,NKPT,NSPIN &
-     &          ,TOTCHA,ISPINDEG,TEMP,WKPT,EPSILON,X0,TOTPOT,EMERMN)
+           CALL ERROR$MSG('OPTION NOT IMPLEMENTED: TFIXTOT=F, TFIXSPIN=T')
+           CALL ERROR$STOP('DYNOCC_INIOCCBYENERGY')
          END IF
        END IF
 !
@@ -2489,12 +2486,17 @@ END IF
         CALL ERROR$STOP('DYNOCC_MERMIN')
       END IF
       FMAX=REAL(ISPINDEG,KIND=8)
+      IF(TEMP.LE.0.D0) THEN
+        CALL ERROR$MSG('TEMPERATURE MUST BE POSITIVE IN DYNOCC_MERMIN')
+        CALL ERROR$R8VAL('TEMP',TEMP)
+        CALL ERROR$STOP('DYNOCC_MERMIN')
+      END IF
 !
 !     ==================================================================
 !     ==  ESTIMATE CHEMICAL POTENTIAL BY AVERAGING THE ONE-PARTICLE   ==
 !     ==  ENERGIES OF THE HIGHEST OCCUPIED BAND                       ==
 !     ==================================================================
-      IB=INT(TOTCHA/FMAX)  
+      IB=INT(TOTCHA/(FMAX*REAL(NSPIN,KIND=8)))  
       IF(IB.GE.NBANDS) THEN
         CALL ERROR$MSG('TO FEW BANDS FOR THE NUMBER OF ELECTRONS')
         CALL ERROR$STOP('DYNOCC_MERMIN')

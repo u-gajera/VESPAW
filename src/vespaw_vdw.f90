@@ -122,7 +122,11 @@ END MODULE PARSC6_MODULE
        ELSE IF(+ID.EQ.'E63') THEN
         TE63=VAL !CALCULATE 3RD ORDER E?
        ELSE IF(+ID.EQ.'PERIODIC') THEN
-        IF(.NOT.VAL)IMAG=0 !NO PERIODIC IMAGES
+        IF(VAL) THEN
+          IMAG=1
+        ELSE
+          IMAG=0 !NO PERIODIC IMAGES
+        END IF
        ELSE
          CALL ERROR$MSG('ID NOT RECOGNIZED')
          CALL ERROR$CHVAL('ID',ID)
@@ -179,12 +183,12 @@ END MODULE PARSC6_MODULE
 !      *************************************************************************
        USE DFTD3_MODULE, ONLY:TON,TE63,FUNCTIONAL,IMAG,RMAX
        IMPLICIT NONE
-       INTEGER(8),INTENT(IN) :: NFIL
+       INTEGER(4),INTENT(IN) :: NFIL
 !      *************************************************************************
        IF(.NOT.TON) RETURN
        WRITE(NFIL,FMT='(/"DFTD3 OBJECT"/15("="))')
        WRITE(NFIL,FMT='(55("."),": ",T1,"FUNCTIONAL"'//',T58,A)')TRIM(FUNCTIONAL)
-       WRITE(NFIL,FMT='(55("."),": ",T1,"THREE PARTICLE CORRECTION?"'//',T58,A)')TE63
+       WRITE(NFIL,FMT='(55("."),": ",T1,"THREE PARTICLE CORRECTION?"'//',T58,L1)')TE63
        WRITE(NFIL,FMT='(55("."),": ",T1,"MAXIMUM RADIUS/R0"'//',T58,F6.3)')RMAX
        IF(IMAG.EQ.0) THEN
          WRITE(NFIL,FMT='("NO PERIODIC IMAGES")')
@@ -412,12 +416,12 @@ PRINT*,'FUNC ',FUNCTIONAL
   INTEGER(4),INTENT(IN) :: NAT, NPAIR  !NO. ATOMS, PAIRS
   REAL(8)   ,INTENT(IN) :: R(3,NAT) !POSITIONS
   REAL(8)   ,INTENT(OUT):: E, F(3,NAT) !ENERGY, FORCES
-  INTEGER(4) :: NSP,ISP,JSP,KSP, IT1,IT2,IT3,IT4,IT5,IT6, IJ,IK,JK,IL,JL,KL,&
-              & IAT,JAT,KAT,LAT, IJCOMP(NPAIR) !PAIR IJ COMPUTED 
-  REAL(8) :: SRCOV, D, DR(3), RBAS(3,3),& !DISTANCES / COORDINATES
-           & E1, F1,F2, FIJ(3),FIK(3),FJK(3),FIL(3),FJL(3),FKL(3),& !ENERGY AND FORCES 
-           & CN(NAT), DCN(NPAIR),& ! 'COORDINATION NUMBERS' OF ALL ATOMS + GRADIENTS
-           & DAMP, DDAMP, R2R4AB, C6, DC6(2), R0, DRIJ(NPAIR,3),& ! VARIOUS QUANTITIES
+  INTEGER(4) :: NSP,ISP,JSP,KSP, IT1,IT2,IT3,IT4,IT5,IT6, IJ,IK,JK,&
+              & IAT,JAT,KAT, IJCOMP(NPAIR) !PAIR IJ COMPUTED 
+  REAL(8) :: SRCOV, D, DR(3), DR1(3), DR2(3), DR3(3), RBAS(3,3),& !DISTANCES / COORDINATES
+           & E1, F1, FIJ(3),FIK(3),FJK(3), D3DE(3), WPAIR, WTRIP,& !ENERGY AND FORCES 
+           & CN(NAT), DCNV(NPAIR,3), DE_DCN(NAT),& ! 'COORDINATION NUMBERS' OF ALL ATOMS + GRADIENTS
+           & DAMP, DDAMP, R2R4AB, C6, DC6(2), R0, R0IJ, R0IK, R0JK, DRIJ(NPAIR,3),& ! VARIOUS QUANTITIES
            & CC6IJ(NPAIR), DCC6IJ(NPAIR,2), R2(3), C9, RCP !FOR 3RD ORDER TERMS
   REAL(8) :: FCN(3,NAT) !USEFULL FOR SMALL NUMBERS???
 ! ..........................................................................
@@ -431,16 +435,17 @@ PRINT*,'FUNC ',FUNCTIONAL
   IF(.NOT.TINI) CALL DFTD3_INITIALIZE(NSP) 
 !
 ! ===  SET RBAS IF PERIODIC IMAGES CONSIDERED                            ===
+  RBAS=0.D0
   IF(IMAG.GT.0)CALL CELL$GETR8A('T(0)',9,RBAS)
 !
 ! ==========================================================================
 ! === CALCULATE COORDINATION NUMBERS + DERIVATIVES & SHORTEST DISTANCES  ===
 ! ==========================================================================
   CN=0.D0
-  DCN=0.D0 
+  DCNV=0.D0 
   DRIJ=0.D0
   IJCOMP=0
-  DO IAT=1,NAT-1
+  DO IAT=1,NAT
     CALL ATOMLIST$GETI4('ISPECIES',IAT,ISP) 
     DO JAT=IAT,NAT  
       CALL ATOMLIST$GETI4('ISPECIES',JAT,JSP) 
@@ -456,12 +461,17 @@ PRINT*,'FUNC ',FUNCTIONAL
       DO IT1=-IMAG,IMAG !ADD MIRROR IMAGES TO CN
         DO IT2=-IMAG,IMAG
           DO IT3=-IMAG,IMAG
-            D=SQRT(SUM((DR(:)+MATMUL(RBAS(:,:),REAL((/IT1,IT2,IT3/),KIND=8)))**2))
-            IF(D.GT.RMAX*R0) CYCLE  !SKIP IF PAIR TOO FAR APART
+            DR1(:)=DR(:)+MATMUL(RBAS(:,:),REAL((/IT1,IT2,IT3/),KIND=8))
+            D=SQRT(SUM(DR1**2))
+            IF(D.GT.RMAX*R0.OR.D.LT.1.D-6) CYCLE  !SKIP IF PAIR TOO FAR APART OR ZERO SELF-TERM
             CALL GETDAMP(D,SRCOV,DAMP,DDAMP)
-            CN(IAT)=CN(IAT)+DAMP !ADD TO BOTH ATOMS
-            CN(JAT)=CN(JAT)+DAMP 
-            DCN(IJ)=DCN(IJ)+DDAMP !ADD (SHORTEST) DIRECTION LATER
+            IF(IAT.EQ.JAT) THEN
+              CN(IAT)=CN(IAT)+DAMP !SELF-IMAGE: COUNT ONCE, ZERO DERIVATIVE WRT R(IAT)
+            ELSE
+              CN(IAT)=CN(IAT)+DAMP !ADD TO BOTH ATOMS
+              CN(JAT)=CN(JAT)+DAMP 
+              DCNV(IJ,:)=DCNV(IJ,:)+DDAMP*DR1(:)/D !D(CN_I)/DR_I = D(CN_J)/DR_I = -D(CN_I)/DR_J
+            END IF
           ENDDO 
         ENDDO 
       ENDDO
@@ -474,12 +484,15 @@ IF(TPRINT)WRITE(*,FMT='("CN OF ALL ATOMS ",6F10.5)')CN(:)
 ! ==========================================================================
   CC6IJ=0.D0
   DCC6IJ=0.D0
+  DE_DCN=0.D0
   DO IAT=1,NAT
     CALL ATOMLIST$GETI4('ISPECIES',IAT,ISP) 
     DO JAT=IAT,NAT
       CALL ATOMLIST$GETI4('ISPECIES',JAT,JSP) 
       IJ=LIN(IAT,JAT)
       IF(IJCOMP(IJ).EQ.0) CYCLE  !DO NOT COMPUTE PAIR
+      WPAIR=1.D0
+      IF(IAT.EQ.JAT) WPAIR=0.5D0 !SYMMETRIC +/- T SELF-IMAGES APPEAR TWICE IN SUM
       CALL GETC6(ISP,JSP,CN(IAT),CN(JAT),C6,DC6)
 IF(TPRINT)WRITE(*,FMT='("C6,DC6(2) ",2I3,5F10.5)')ISP,JSP,CN(IAT),CN(JAT),C6,DC6
 !     *** STORE C6, DC6 FOR E63 IF CALCULATED ******
@@ -495,52 +508,22 @@ IF(TPRINT)WRITE(*,FMT='("C6,DC6(2) ",2I3,5F10.5)')ISP,JSP,CN(IAT),CN(JAT),C6,DC6
           DO IT3=-IMAG,IMAG
             DR(:)=DRIJ(IJ,:)+MATMUL(RBAS(:,:),REAL((/IT1,IT2,IT3/),KIND=8)) 
             D=SQRT(SUM(DR(:)**2)) !CAN BE 0!
-            IF(D.GT.RMAX*R0.OR.D.LT.1.E-6) CYCLE  !SKIP IF PAIR TOO FAR APART, OR TOO CLOSE
+            IF(D.GT.RMAX*R0.OR.D.LT.1.D-6) CYCLE  !SKIP IF PAIR TOO FAR APART, OR TOO CLOSE
             CALL DFTD3_PAIR(D,R0,C6,R2R4AB,E1,F1)
 !     ***** WRITE TO STDOUT FOR CHECK ***********************
 IF(TPRINT)WRITE(*,FMT='("PAIR(-POS) VDW-ENERGY AND -FORCE OF ATOMS ",2I3,2E10.3)')IAT,JAT,E1,F1
-            E=E+E1
+            E=E+WPAIR*E1
             DR=DR/D
-            F(:,IAT)=F(:,IAT)-F1*DR(:) !ADD DIRECTION, IF I=J THEN F=0;)
-            F(:,JAT)=F(:,JAT)+F1*DR(:)
-            IF(IT1.EQ.0.AND.IT2.EQ.0.AND.IT3.EQ.0) THEN !ONLY 1 OF J IMAGES!
-              DO KAT=1,NAT !EFFECTIVE 3 PARTICLE FORCE FROM CNS: SMALL=>NO IMAGES
-                IK=LIN(IAT,KAT)
-                FIK=0.D0 !FORCE FROM EIJ BY MOVING KAT VIA CN(IAT)
-                IF(IJCOMP(IK).EQ.1) THEN  !DO COMPUTE PAIR
-                  DR(:)=DRIJ(IK,:)
-                  D=SQRT(SUM(DR(:)**2)) !CAN BE 0!
-                  IF(D.GT.1.E-6)FIK(:)=E1*DC6(1)*DCN(IK)*DR(:)/D
-!IF(IAT.EQ.4.AND.KAT.EQ.5)PRINT*,'IK',FIK(3), E1,DC6(1), DCN(IK), DR(3), D
-                ENDIF
-                JK=LIN(JAT,KAT)
-                FJK=0.D0 !FORCE FROM EIJ BY MOVING KAT VIA CN(JAT)
-                IF(IJCOMP(JK).EQ.1) THEN  !DO COMPUTE PAIR
-                  DR(:)=DRIJ(JK,:)
-                  D=SQRT(SUM(DR(:)**2)) !CAN BE 0!
-                  IF(D.GT.1.E-6)FJK(:)=E1*DC6(2)*DCN(JK)*DR(:)/D 
-!IF(JAT.EQ.5.AND.KAT.EQ.4)PRINT*,'JK',FJK(3), E1,DC6(2), DCN(JK), DR(3), D
-                ENDIF
-!       ***** WRITE TO STDOUT FOR CHECK ***********************
-IF(TPRINT)WRITE(*,FMT='("PAIR(-CN) VDW-FORCE OF ATOMS ",3I3,2E10.3)')& 
-               &IAT,JAT,KAT,SQRT(SUM(FIK**2)),SQRT(SUM(FJK**2))
-                FCN(:,KAT)=FCN(:,KAT)+FIK(:)+FJK(:)  
-                FCN(:,JAT)=FCN(:,JAT)-FJK(:) !SUM OF ALL FORCES SHOULD BE 0
-                FCN(:,IAT)=FCN(:,IAT)-FIK(:)
-              ENDDO !KAT
-            ENDIF !SELECT IMAGE
+            F(:,IAT)=F(:,IAT)-WPAIR*F1*DR(:) !ADD DIRECTION, IF I=J THEN F=0;)
+            F(:,JAT)=F(:,JAT)+WPAIR*F1*DR(:)
+            DE_DCN(IAT)=DE_DCN(IAT)+WPAIR*E1*DC6(1)
+            DE_DCN(JAT)=DE_DCN(JAT)+WPAIR*E1*DC6(2)
           ENDDO !IT3
         ENDDO !IT2
       ENDDO !IT1
     ENDDO !JAT
   ENDDO !IAT
 IF(TPRINT) WRITE(*,FMT='("TOTAL PAIR VDW-ENERGY ",F10.5)')E
-  DO IAT=1,NAT
-IF(TPRINT) WRITE(*,FMT='("TOTPAIR VDW-FORCE(POS/CN)4ATOM ",I3,2F10.5)')IAT,SQRT(SUM(F(:,IAT)**2)),SQRT(SUM(FCN(:,IAT)**2))
-  ENDDO
-  F(:,:) = F(:,:) + FCN(:,:)
-  FCN(:,:)=0.D0
-      
 ! ==========================================================================
 ! === CALCULATE E63 NON-ADDITIVE THIRD-ORDER ENERGY USING AVERAGED C6    ===
 ! === BEWARE: PERIODIC ATOM CHAINS POSSIBLE, E63 SMALL ANYHOW.           ===
@@ -552,71 +535,52 @@ IF(TPRINT) WRITE(*,FMT='("TOTPAIR VDW-FORCE(POS/CN)4ATOM ",I3,2F10.5)')IAT,SQRT(
         CALL ATOMLIST$GETI4('ISPECIES',JAT,JSP) 
         IJ=LIN(IAT,JAT)
         IF(IJCOMP(IJ).EQ.0) CYCLE !SKIP PAIR
+        R0IJ=RCUTAB(ISP,JSP)
         DO IT1=-IMAG,IMAG !ADD SUPERCELL IMAGES
         DO IT2=-IMAG,IMAG
         DO IT3=-IMAG,IMAG
-          R2(1)=SUM((DRIJ(IJ,:)+MATMUL(RBAS(:,:),REAL((/IT1,IT2,IT3/),KIND=8)))**2) !0?
-          IF(R2(1).GT.(RMAX*R0)**2.OR.R2(1).LT.1.E-10) CYCLE  !SKIP IF PAIR TOO FAR APART
+          DR1(:)=DRIJ(IJ,:)+MATMUL(RBAS(:,:),REAL((/IT1,IT2,IT3/),KIND=8))
+          R2(1)=SUM(DR1**2)
+          IF(R2(1).GT.(RMAX*R0IJ)**2.OR.R2(1).LT.1.D-10) CYCLE  !SKIP IF PAIR TOO FAR APART
           DO KAT=JAT,NAT !TAKE ALL COMBINATIONS OF POSSIBLE PAIRS PRECISELY ONCE
             CALL ATOMLIST$GETI4('ISPECIES',KAT,KSP) 
             IK=LIN(IAT,KAT)
-            JK=LIN(JAT,KAT) !ALSO RESET R0?!
+            JK=LIN(JAT,KAT)
             IF((IJCOMP(IK)*IJCOMP(JK)).EQ.0) CYCLE !SKIP PAIRS FOR SPEEDUP
+            R0IK=RCUTAB(ISP,KSP)
+            R0JK=RCUTAB(JSP,KSP)
+            IF(IAT.EQ.JAT.AND.JAT.EQ.KAT) THEN
+              WTRIP=1.D0/6.D0
+            ELSE IF(IAT.EQ.JAT.OR.JAT.EQ.KAT) THEN
+              WTRIP=0.5D0
+            ELSE
+              WTRIP=1.D0
+            END IF
             DO IT4=-IMAG,IMAG !ADD SUPERCELL IMAGES
             DO IT5=-IMAG,IMAG
             DO IT6=-IMAG,IMAG
-              R2(2)=SUM((DRIJ(IK,:)+MATMUL(RBAS(:,:),REAL((/IT4,IT5,IT6/),KIND=8)))**2) !0?
-              IF(R2(2).GT.(RMAX*R0)**2.OR.R2(2).LT.1.E-10) CYCLE  !SKIP IF PAIR TOO FAR APART
-              R2(3)=SUM((DRIJ(JK,:)&
-                  &+MATMUL(RBAS(:,:),REAL((/IT4-IT1,IT5-IT2,IT6-IT3/),KIND=8)))**2) !0? 
-              IF(R2(3).GT.(RMAX*R0)**2.OR.R2(3).LT.1.E-10) CYCLE  !SKIP IF PAIR TOO FAR APART
-!             PROPER R0?
-!             R2=(/ SUM(DRIJ(IJ,:)**2), SUM(DRIJ(IK,:)**2), SUM(DRIJ(JK,:)**2) /)      
+              DR2(:)=DRIJ(IK,:)+MATMUL(RBAS(:,:),REAL((/IT4,IT5,IT6/),KIND=8))
+              R2(2)=SUM(DR2**2)
+              IF(R2(2).GT.(RMAX*R0IK)**2.OR.R2(2).LT.1.D-10) CYCLE  !SKIP IF PAIR TOO FAR APART
+              DR3(:)=DR2(:)-DR1(:)
+              R2(3)=SUM(DR3**2)
+              IF(R2(3).GT.(RMAX*R0JK)**2.OR.R2(3).LT.1.D-10) CYCLE  !SKIP IF PAIR TOO FAR APART
               C9= CC6IJ(IJ) * CC6IJ(IK) * CC6IJ(JK)  !CN DEPENDENT, MAKES O(NAT^4) FORCE!
-              RCP= RCUTAB(ISP,JSP) * RCUTAB(ISP,KSP) * RCUTAB(JSP,KSP) 
-              CALL DFTD3_E63(R2,C9,RCP,E1,F1,F2) 
-              E=E+E1
-              FIJ(:)= (F2+F1/R2(1))*DRIJ(IJ,:) 
-              FIK(:)= (F2+F1/R2(2))*DRIJ(IK,:) 
-              FJK(:)= (F2+F1/R2(3))*DRIJ(JK,:) 
+              RCP= R0IJ * R0IK * R0JK
+              CALL DFTD3_E63(R2,C9,RCP,E1,D3DE)
+              E=E+WTRIP*E1
+              FIJ(:)=2.D0*WTRIP*D3DE(1)*DR1(:)
+              FIK(:)=2.D0*WTRIP*D3DE(2)*DR2(:)
+              FJK(:)=2.D0*WTRIP*D3DE(3)*DR3(:)
 !         ***** WRITE TO STDOUT FOR CHECK ***********************
 IF(TPRINT)WRITE(*,FMT='("TRIPLE(-POS) VDW-ENERGY AND -FORCE OF ATOMS ",3I3,4F10.5)')& 
- &IAT,JAT,KAT,E1,SQRT(SUM(FIJ(:)**2)),SQRT(SUM(FIK(:)**2)),SQRT(SUM(FJK(:)**2)) 
-              FCN(:,IAT)= FCN(:,IAT) - FIJ(:) - FIK(:) 
-              FCN(:,JAT)= FCN(:,JAT) - FJK(:) + FIJ(:)
-              FCN(:,KAT)= FCN(:,KAT) + FIK(:) + FJK(:) 
-              IF(IT1.EQ.0.AND.IT2.EQ.0.AND.IT3.EQ.0) THEN !ONLY 1 OF IMAGES & NO SELF-TERMS
-                DO LAT=1,NAT !ONLY FEW ATOMS WITHIN RANGE & SIMPLE NUMERICS, SMALL
-                  IL=LIN(IAT,LAT)
-                  FIL=0.D0
-                  IF(IJCOMP(IL).EQ.1) THEN  !DO COMPUTE PAIR
-                    DR(:)=DRIJ(IL,:)
-                    D=SQRT(SUM(DR(:)**2))
-                    IF(D.GT.1.E-6)FIL(:)= E1*(DCC6IJ(IJ,1) + DCC6IJ(IK,1))*DCN(IL)*DR(:)/D
-                  ENDIF
-                  JL=LIN(JAT,LAT)
-                  FJL=0.D0
-                  IF(IJCOMP(JL).EQ.1) THEN  !DO COMPUTE PAIR
-                    DR(:)=DRIJ(JL,:)
-                    D=SQRT(SUM(DR(:)**2))
-                    IF(D.GT.1.E-6)FJL(:)= E1*(DCC6IJ(IJ,2) + DCC6IJ(JK,1))*DCN(JL)*DR(:)/D
-                  ENDIF
-                  KL=LIN(KAT,LAT)
-                  FKL=0.D0
-                  IF(IJCOMP(KL).EQ.1) THEN  !DO COMPUTE PAIR
-                    DR(:)=DRIJ(KL,:)
-                    D=SQRT(SUM(DR(:)**2))
-                    IF(D.GT.1.E-6)FKL(:)= E1*(DCC6IJ(IK,2) + DCC6IJ(JK,2))*DCN(KL)*DR(:)/D
-                  ENDIF
-!           ***** WRTIE TO STDOUT FOR CHECK ***********************
-IF(TPRINT)WRITE(*,FMT='("TRIPLE(-CN) VDW-FORCE OF ATOMS ",4I3,3F10.5)')IAT,JAT,KAT,LAT,& 
- &SQRT(SUM(FIL(:)**2)),SQRT(SUM(FJL(:)**2)),SQRT(SUM(FKL(:)**2))
-                FCN(:,LAT)= FCN(:,LAT) + FIL(:) + FJL(:) + FKL(:)
-                FCN(:,KAT)= FCN(:,KAT) - FKL(:) !SUM OF ALL FORCES SHOULD BE 0.
-                FCN(:,JAT)= FCN(:,JAT) - FJL(:)  
-                FCN(:,IAT)= FCN(:,IAT) - FIL(:) 
-                ENDDO 
-              ENDIF
+ &IAT,JAT,KAT,WTRIP*E1,SQRT(SUM(FIJ(:)**2)),SQRT(SUM(FIK(:)**2)),SQRT(SUM(FJK(:)**2)) 
+              F(:,IAT)=F(:,IAT)-FIJ(:)-FIK(:)
+              F(:,JAT)=F(:,JAT)+FIJ(:)-FJK(:)
+              F(:,KAT)=F(:,KAT)+FIK(:)+FJK(:)
+              DE_DCN(IAT)=DE_DCN(IAT)+WTRIP*E1*(DCC6IJ(IJ,1)+DCC6IJ(IK,1))
+              DE_DCN(JAT)=DE_DCN(JAT)+WTRIP*E1*(DCC6IJ(IJ,2)+DCC6IJ(JK,1))
+              DE_DCN(KAT)=DE_DCN(KAT)+WTRIP*E1*(DCC6IJ(IK,2)+DCC6IJ(JK,2))
             ENDDO !IT6
             ENDDO
             ENDDO
@@ -627,6 +591,14 @@ IF(TPRINT)WRITE(*,FMT='("TRIPLE(-CN) VDW-FORCE OF ATOMS ",4I3,3F10.5)')IAT,JAT,K
       ENDDO !JAT
     ENDDO !IAT
   ENDIF !TE63
+  DO IAT=1,NAT-1
+    DO JAT=IAT+1,NAT
+      IJ=LIN(IAT,JAT)
+      IF(IJCOMP(IJ).EQ.0) CYCLE
+      FCN(:,IAT)=FCN(:,IAT)-(DE_DCN(IAT)+DE_DCN(JAT))*DCNV(IJ,:)
+      FCN(:,JAT)=FCN(:,JAT)+(DE_DCN(IAT)+DE_DCN(JAT))*DCNV(IJ,:)
+    ENDDO
+  ENDDO
   DO IAT=1,NAT
     F(:,IAT) = F(:,IAT) + FCN(:,IAT)
 IF(TPRINT) WRITE(*,FMT='("TOTAL VDW-FORCE OF ATOM ",I3,3F10.5)')IAT,F(:,IAT)
@@ -644,7 +616,7 @@ IF(TPRINT) WRITE(*,FMT='("TOTAL VDW-FORCE OF ATOM ",I3,3F10.5)')IAT,F(:,IAT)
   REAL(8), INTENT(IN)  :: D, R0, C6, R2R4AB
   REAL(8), INTENT(OUT) :: E, GRAD
   REAL(8), PARAMETER   :: RS8=RS18, ALP8=ALP+2.
-  REAL(8)              :: DAMP6, DAMP8, E6, E8
+  REAL(8)              :: DAMP6, DAMP8, E6, E8, E6_RAW, E8_RAW
 ! ..........................................................................
   IF(D.LT.1.E-6) THEN !NO SELF-INTERACTION
     E=.0D0
@@ -654,15 +626,17 @@ IF(TPRINT) WRITE(*,FMT='("TOTAL VDW-FORCE OF ATOM ",I3,3F10.5)')IAT,F(:,IAT)
 !
 ! 6TH ORDER TERM - BOUNDARY CORRECTION
   DAMP6 =1.D0/( 1.D0+6.D0*EXP(LOG(RS6*R0/D)*ALP) ) !**ONLY INT; R0=0??
-  E6 =C6*DAMP6/D**6 - C6/(( 1.D0+6.D0*EXP(LOG(RS6/RMAX)*ALP) )*(RMAX*R0)**6) 
+  E6_RAW=C6*DAMP6/D**6
+  E6 =E6_RAW - C6/(( 1.D0+6.D0*EXP(LOG(RS6/RMAX)*ALP) )*(RMAX*R0)**6) 
 
 ! 8TH ORDER TERM - BOUNDARY CORRECTION
   DAMP8 =1.D0/( 1.D0+6.D0*EXP(LOG(RS8*R0/D)*ALP8) )
-  E8 =3.0D0*C6*R2R4AB*(DAMP8/D**8 - 1.D0/&
-     &(( 1.D0+6.D0*EXP(LOG(RS8/RMAX)*ALP8) )*(RMAX*R0)**8))
+  E8_RAW=3.0D0*C6*R2R4AB*DAMP8/D**8
+  E8 =E8_RAW - 3.0D0*C6*R2R4AB/&
+     &(( 1.D0+6.D0*EXP(LOG(RS8/RMAX)*ALP8) )*(RMAX*R0)**8)
   E =-E6*S6-E8*S18 
-  GRAD = E6*S6 *(6.D0+ALP *(DAMP6-1.))/D &!*-DR(:)/D OUTSIDE
-      &+ E8*S18*(8.D0+ALP8*(DAMP8-1.))/D
+  GRAD = E6_RAW*S6 *(6.D0+ALP *(DAMP6-1.))/D &!*-DR(:)/D OUTSIDE
+      &+ E8_RAW*S18*(8.D0+ALP8*(DAMP8-1.))/D
 !      - E/C6 *DC6*DCN*DR(:)/D OUTSIDE
   RETURN
   END SUBROUTINE
@@ -670,33 +644,38 @@ IF(TPRINT) WRITE(*,FMT='("TOTAL VDW-FORCE OF ATOM ",I3,3F10.5)')IAT,F(:,IAT)
 ! **************************************************************************
 ! *** CALCULATE E63 NON-ADDITIVE THIRD-ORDER ENERGY USING AVERAGED C6    ***
 ! **************************************************************************
-  SUBROUTINE DFTD3_E63(R2,C9,RCP,E63,DE1,DE2) 
+  SUBROUTINE DFTD3_E63(R2,C9,RCP,E63,D3DE) 
   USE DFTD3_MODULE, ONLY:ALP,S6,K2
   IMPLICIT NONE
   REAL(8), INTENT(IN)  :: R2(3), C9, RCP !SQUARED D-S, PRODUCT C6-S & RCOV-S
-  REAL(8), INTENT(OUT) :: E63, DE1,DE2 !ENERGY AND DERIVATIVES
-  REAL(8)              :: DE3, T1,T2,T3, C1=6.D0*EXP(LOG(K2)*ALP)
+  REAL(8), INTENT(OUT) :: E63, D3DE(3) !ENERGY AND DERIVATIVES WRT R2(1:3)
+  REAL(8)              :: T1,T2,T3,DT2(3),BASE,FAC_T2,C1
 ! ..........................................................................
                        CALL TRACE$PUSH('DFTD3_E63')
+  C1 = 6.D0*EXP(LOG(K2)*ALP)
 ! CONTRIBUTIONS TO ANGULAR TERMS & DAMPING FUNCTION PRODUCT
   T3 = R2(1)*R2(2)*R2(3)
   IF(T3.LT.1.E-12) THEN !2 IDENTICAL ATOMS
     E63=.0D0
-    DE1=.0D0
-    DE2=.0D0
+    D3DE(:)=.0D0
+                       CALL TRACE$POP
     RETURN
   ENDIF
   T2 = (R2(1)+R2(2)-R2(3))*(R2(1)+R2(3)-R2(2))*(R2(2)+R2(3)-R2(1))
-  T1 = 1.D0/( 1.D0+C1*(RCP/SQRT(T3))**(ALP/3.) )
+  T1 = 1.D0/( 1.D0+C1*(RCP/SQRT(T3))**(ALP/3.D0) )
 
 ! C9 HAS POSITIVE SIGN
   E63 = S6*T1*C9*(0.375D0*T2/T3+1.0D0)/T3**1.5D0  !SUBTRACT RMAX*R0???
 
-! CALCULATE FORCE CONTRIBUTIONS
-! DE4 = -E63/CC6AB *DCC6AB*DCN*DR(:)/D                               OUTSIDE ROUTINE
-  DE3 = -S6*T1*C9*(0.9375*T2/T3+1.5D0)/T3**1.5D0 
-  DE2 =  S6*T1*C9*0.75D0*(SUM(R2(:))**2-2.*SUM(R2(:)**2))/T3**2.5D0 ! *DR(:) OUTSIDE 
-  DE1 =  E63*ALP*(T1-1.)/3. + DE3                   ! *DR(:)/R2(IJ)) OUTSIDE ROUTINE
+! EXACT D(E63)/D(R2(I))
+  BASE = E63*ALP*(1.D0-T1)/6.D0 - S6*T1*C9*(0.9375D0*T2/T3+1.5D0)/T3**1.5D0
+  FAC_T2 = S6*T1*C9*0.375D0/(T3**2.5D0)
+  DT2(1) = -3.D0*R2(1)**2 + 2.D0*R2(1)*(R2(2)+R2(3)) + (R2(2)-R2(3))**2
+  DT2(2) = -3.D0*R2(2)**2 + 2.D0*R2(2)*(R2(1)+R2(3)) + (R2(1)-R2(3))**2
+  DT2(3) = -3.D0*R2(3)**2 + 2.D0*R2(3)*(R2(1)+R2(2)) + (R2(1)-R2(2))**2
+  D3DE(1) = BASE/R2(1) + FAC_T2*DT2(1)
+  D3DE(2) = BASE/R2(2) + FAC_T2*DT2(2)
+  D3DE(3) = BASE/R2(3) + FAC_T2*DT2(3)
                        CALL TRACE$POP
   RETURN
   END SUBROUTINE

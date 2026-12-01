@@ -101,7 +101,7 @@ END MODULE AUGMENTATION_MODULE
       ID(9)='CORE RELAXATION'          
       ID(10)='EXTERNAL 1CENTER POTENTIAL'          
       DO I=1,NE
-        VAL(NE)=0.D0
+        VAL(I)=0.D0
       ENDDO
       RETURN
       END
@@ -510,7 +510,7 @@ END MODULE AUGMENTATION_MODULE
       ALLOCATE(RHO(NR,LMRX,1))
       RHO(:,:,1)=PSRHO(:,:,1)
       RHO(:,1,1)=RHO(:,1,1)+PSCORE(:)   
-      CALL AUGMENTATION_ADJUSTVQLM(GID,NR,LMRX,RHO,RCSM,QLM,VQLM1)
+      CALL AUGMENTATION_ADJUSTVQLM(GID,NR,LMRX,RHO,RCSM,QLM,RHOB,VQLM1)
       VQLM1(:)=VQLM1(:)+VQLM(:)
       DEALLOCATE(RHO)
 !     
@@ -2403,7 +2403,7 @@ STOP
       END
 !
 !     ..................................................................
-      SUBROUTINE AUGMENTATION_ADJUSTVQLM(GID,NR,LMRX,PSRHO,RCSM,QLM,VQLM)
+      SUBROUTINE AUGMENTATION_ADJUSTVQLM(GID,NR,LMRX,PSRHO,RCSM,QLM,RHOB,VQLM)
 !     ******************************************************************
 !     **                                                              **
 !     **                                                              **
@@ -2415,6 +2415,7 @@ STOP
       INTEGER(4) ,INTENT(IN) :: LMRX
       REAL(8)    ,INTENT(IN) :: PSRHO(NR,LMRX) ! INCLUDES PSEUDO CORE DENSITY
       REAL(8)    ,INTENT(IN) :: QLM(LMRX)
+      REAL(8)    ,INTENT(IN) :: RHOB
       REAL(8)    ,INTENT(OUT):: VQLM(LMRX)
       REAL(8)                :: R(NR)
       REAL(8)                :: AUX(NR)
@@ -2422,10 +2423,12 @@ STOP
       REAL(8)                :: G(NR)
       REAL(8)                :: ALPHA   !1/RCSM
       REAL(8)                :: CL
-      REAL(8)                :: SVAR
+      REAL(8)                :: SVAR,PI,VBACK
       INTEGER(4)             :: L,M,LM
       INTEGER(4)             :: LX
 !     ******************************************************************
+      PI=4.D0*ATAN(1.D0)
+      VBACK=-2.D0*PI*RHOB/3.D0*SQRT(4.D0*PI)
       CALL RADIAL$R(GID,NR,R)
 !
 !     ==================================================================
@@ -2448,6 +2451,7 @@ STOP
           LM=LM+1
           RHO=PSRHO(:,LM)+QLM(LM)*G(:)
           CALL RADIAL$POISSON(GID,NR,L,RHO,AUX)
+          IF(L.EQ.0) AUX(:)=AUX(:)+VBACK*R(:)**2
           AUX(:)=AUX(:)*G(:)*R(:)**2
           CALL RADIAL$INTEGRAL(GID,NR,AUX,SVAR)
           VQLM(LM)=-SVAR

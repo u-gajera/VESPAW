@@ -112,6 +112,7 @@ MODULE DFT_MODULE
       TLYP88 =.FALSE.  ! USE LEE YANG PARR GC
       TSCANL =.FALSE.  ! SCAN0R: USE SCAN-L EXCHANGE (ONSITE/AUGMENTATION ONLY)
       TSCAN  =.FALSE.  ! SCAN0R: USE REAL SCAN EXCHANGE (ONSITE/AUGMENTATION ONLY)
+      SCALEX =1.D0
 !     == R2SCAN (TYPE 22) IS TSCAN WITH THE R2SCAN FORMS OF THE ENHANCEMENT  ==
 !     == FACTOR AND THE CORRELATION ENERGY (SWITCH IN SCAN_X_MODULE)          ==
       CALL SCAN$SETR2SCAN(IT.EQ.22)
@@ -588,10 +589,9 @@ MODULE DFT_MODULE
         IF(IT.EQ.81) THEN ;TCHK=.TRUE. ;TGRA=.TRUE.  ;END IF
         IF(IT.EQ.9)  THEN ;TCHK=.TRUE. ;TGRA=.TRUE.  ;END IF
         IF(IT.EQ.10) THEN ;TCHK=.TRUE. ;TGRA=.TRUE.  ;END IF
-        IF(IT.EQ.-10) THEN ;TCHK=.TRUE. ;TGRA=.TRUE.
-          CALL PBE$SETL4('BUGFIX1',.FALSE.)
-          CALL EXCHANGE$SETL4('BUGFIX1',.FALSE.)
-        END IF
+        IF(IT.EQ.-10) THEN ;TCHK=.TRUE. ;TGRA=.TRUE. ;END IF
+        CALL PBE$SETL4('BUGFIX1',IT.NE.-10)
+        CALL EXCHANGE$SETL4('BUGFIX1',IT.NE.-10)
         IF(IT.EQ.11) THEN ;TCHK=.TRUE. ;TGRA=.TRUE.  ;END IF
         IF(IT.EQ.12.OR.IT.EQ.-12) THEN ;TCHK=.TRUE. ;TGRA=.TRUE.  ;END IF
         IF(IT.EQ.13) THEN ;TCHK=.TRUE. ;TGRA=.TRUE.  ;END IF
@@ -1022,6 +1022,11 @@ MODULE DFT_MODULE
         CALL ERROR$MSG('(ANGULARXC=EXACT); HIGHER DERIVATIVES ARE NOT AVAILABLE')
         CALL ERROR$STOP('DFT2')
       END IF
+      IF(TSCAN.OR.TSCANL) THEN
+        CALL ERROR$MSG('META-GGA (SCAN-L, SCAN, R2SCAN) CANNOT BE EVALUATED BY DFT2')
+        CALL ERROR$I4VAL('TYPE',IT)
+        CALL ERROR$STOP('DFT2')
+      END IF
 !
 !     ==================================================================
 !     == INITIALIZE VALUES                                            ==
@@ -1107,7 +1112,7 @@ MODULE DFT_MODULE
         D2EXC1(3,2)=D2EXC1(2,3)
         EXC=EXC+EXC1
         DEXC(1:3)=DEXC(1:3)+DEXC1(1:3)        
-        D2EXC(1:3,1:3)=D2EXC(1:3,1:3)+D2EXC(1:3,1:3)
+        D2EXC(1:3,1:3)=D2EXC(1:3,1:3)+D2EXC1(1:3,1:3)
       END IF
 !
 !     ==================================================================
@@ -1193,6 +1198,11 @@ MODULE DFT_MODULE
       IF(HYBSRA.NE.0.D0.AND..NOT.THYBOFF) THEN
         CALL ERROR$MSG('HSE SHORT-RANGE EXCHANGE NEEDS FIRST DERIVATIVES ONLY')
         CALL ERROR$MSG('(ANGULARXC=EXACT); HIGHER DERIVATIVES ARE NOT AVAILABLE')
+        CALL ERROR$STOP('DFT3')
+      END IF
+      IF(TSCAN.OR.TSCANL) THEN
+        CALL ERROR$MSG('META-GGA (SCAN-L, SCAN, R2SCAN) CANNOT BE EVALUATED BY DFT3')
+        CALL ERROR$I4VAL('TYPE',IT)
         CALL ERROR$STOP('DFT3')
       END IF
 !
@@ -1285,7 +1295,7 @@ MODULE DFT_MODULE
         D2EXC1(3,2)=D2EXC1(2,3)
         EXC=EXC+EXC1
         DEXC(1:3)=DEXC(1:3)+DEXC1(1:3)        
-        D2EXC(1:3,1:3)=D2EXC(1:3,1:3)+D2EXC(1:3,1:3)
+        D2EXC(1:3,1:3)=D2EXC(1:3,1:3)+D2EXC1(1:3,1:3)
       END IF
 !
 !     ==================================================================
@@ -1785,16 +1795,12 @@ END MODULE EXCHANGE_MODULE
 !     ==================================================================
       DO I=1,NSPIN
         CALL EXCHANGE_X1(RHO(I),GRHO2(I),EX(I),EX_R(I),EX_G(I))
+        IF(TXALPHA) THEN
+          EX(I)=1.5D0*XALPHA*EX(I)
+          EX_R(I)=1.5D0*XALPHA*EX_R(I)
+          EX_G(I)=1.5D0*XALPHA*EX_G(I)
+        END IF
       ENDDO
-!
-!     ==================================================================
-!     == MODIFY FOR XALPHA                                            ==
-!     ==================================================================
-      IF(TXALPHA) THEN
-        EX(I)=1.5D0*XALPHA*EX(I)
-        EX_R(I)=1.5D0*XALPHA*EX_R(I)
-        EX_G(I)=1.5D0*XALPHA*EX_G(I)
-      END IF
 !
 !     ==================================================================
 !     == TRANSFORM BACK TO TOTAL AND SPIN DENSITIES                   ==
@@ -1863,19 +1869,15 @@ END MODULE EXCHANGE_MODULE
       DO I=1,NSPIN
         CALL EXCHANGE_X2(RHO(I),GRHO2(I),EX(I),EX_R(I),EX_G(I) &
      &            ,EX_RR(I),EX_RG(I),EX_GG(I))
+        IF(TXALPHA) THEN
+          EX(I)=1.5D0*XALPHA*EX(I)
+          EX_R(I)=1.5D0*XALPHA*EX_R(I)
+          EX_G(I)=1.5D0*XALPHA*EX_G(I)
+          EX_RR(I)=1.5D0*XALPHA*EX_RR(I)
+          EX_RG(I)=1.5D0*XALPHA*EX_RG(I)
+          EX_GG(I)=1.5D0*XALPHA*EX_GG(I)
+        END IF
       ENDDO
-!
-!     ==================================================================
-!     == MODIFY FOR XALPHA                                            ==
-!     ==================================================================
-      IF(TXALPHA) THEN
-        EX(I)=1.5D0*XALPHA*EX(I)
-        EX_R(I)=1.5D0*XALPHA*EX_R(I)
-        EX_G(I)=1.5D0*XALPHA*EX_G(I)
-        EX_RR(I)=1.5D0*XALPHA*EX_RR(I)
-        EX_RG(I)=1.5D0*XALPHA*EX_RG(I)
-        EX_GG(I)=1.5D0*XALPHA*EX_GG(I)
-      END IF
 !
 !     ==================================================================
 !     == TRANSFORM BACK TO TOTAL AND SPIN DENSITIES                   ==
@@ -1975,23 +1977,19 @@ END MODULE EXCHANGE_MODULE
       DO I=1,NSPIN
         CALL EXCHANGE_X3(RHO(I),GRHO2(I),EX(I),EX_R(I),EX_G(I) &
      &  ,EX_RR(I),EX_RG(I),EX_GG(I),EX_RRR(I),EX_RRG(I),EX_RGG(I),EX_GGG(I))
+        IF(TXALPHA) THEN
+          EX(I)=1.5D0*XALPHA*EX(I)
+          EX_R(I)=1.5D0*XALPHA*EX_R(I)
+          EX_G(I)=1.5D0*XALPHA*EX_G(I)
+          EX_RR(I)=1.5D0*XALPHA*EX_RR(I)
+          EX_RG(I)=1.5D0*XALPHA*EX_RG(I)
+          EX_GG(I)=1.5D0*XALPHA*EX_GG(I)
+          EX_RRR(I)=1.5D0*XALPHA*EX_RRR(I)
+          EX_RRG(I)=1.5D0*XALPHA*EX_RRG(I)
+          EX_RGG(I)=1.5D0*XALPHA*EX_RGG(I)
+          EX_GGG(I)=1.5D0*XALPHA*EX_GGG(I)
+        END IF
       ENDDO
-!
-!     ==================================================================
-!     == MODIFY FOR XALPHA                                            ==
-!     ==================================================================
-      IF(TXALPHA) THEN
-        EX(I)=1.5D0*XALPHA*EX(I)
-        EX_R(I)=1.5D0*XALPHA*EX_R(I)
-        EX_G(I)=1.5D0*XALPHA*EX_G(I)
-        EX_RR(I)=1.5D0*XALPHA*EX_RR(I)
-        EX_RG(I)=1.5D0*XALPHA*EX_RG(I)
-        EX_GG(I)=1.5D0*XALPHA*EX_GG(I)
-        EX_RRR(I)=1.5D0*XALPHA*EX_RRR(I)
-        EX_RRG(I)=1.5D0*XALPHA*EX_RRG(I)
-        EX_RGG(I)=1.5D0*XALPHA*EX_RGG(I)
-        EX_GGG(I)=1.5D0*XALPHA*EX_GGG(I)
-      END IF
 !
 !     ==================================================================
 !     == TRANSFORM BACK TO TOTAL AND SPIN DENSITIES                   ==
@@ -2261,6 +2259,7 @@ END MODULE EXCHANGE_MODULE
         EX_RR=0.D0
         EX_RG=0.D0
         EX_GG=0.D0
+        RETURN
       END IF
 !     
 !     =================================================================
@@ -2390,6 +2389,7 @@ END MODULE EXCHANGE_MODULE
         EX_RRG=0.D0
         EX_RGG=0.D0
         EX_GGG=0.D0
+        RETURN
       END IF
 !     
 !     =================================================================
@@ -2863,6 +2863,7 @@ CONTAINS
       FACDF=FACF*4.D0/3.D0
       FACD2F=FACDF/3.D0
       FACD3F=-FACD2F*2.D0/3.D0
+      TINI=.TRUE.
       RETURN
       END SUBROUTINE PERDEWZUNGER_INITIALIZE
 END MODULE PERDEWZUNGER_MODULE
@@ -3492,6 +3493,7 @@ END MODULE PERDEWZUNGER_MODULE
         CALL ERROR$MSG('ID_ NOT RECOGNIZED')
         CALL ERROR$STOP('BARTHHEDIN_INITIALIZE')
       END IF
+      RSFAC=(3.D0/(16.D0*ATAN(1.D0)))**(1.D0/3.D0)
 !     ********************************************************************
       RETURN
       END
@@ -3622,7 +3624,7 @@ CONTAINS
       ALLOCATE(DONEBYDARRAY(NSIG))
       ALLOCATE(D2ONEBYDARRAY(NSIG))
       CALL TABLE1D$MAKE(SIGTABLE,0.D0,1.D0-1.D-12,NSIG)
-      DO I=1,NRHO
+      DO I=1,NSIG
         CALL TABLE1D$XOFI(SIGTABLE,I,SIGMA)
         CALL PERDEW_SPINDEP2(SIGMA,ONEBYDARRAY(I),DONEBYDARRAY(I),D2ONEBYDARRAY(I))
       ENDDO
@@ -4158,7 +4160,7 @@ END MODULE PERDEW_MODULE
       REAL(8)   ,INTENT(OUT)  :: EXC
       REAL(8)   ,INTENT(OUT)  :: VXC(5)
       REAL(8)   ,INTENT(OUT)  :: V2XC(5,5)
-      REAL(8)   ,PARAMETER    :: RHOMIN=1.D-5
+      REAL(8)   ,PARAMETER    :: RHOMIN=1.D-6
       REAL(8)   ,PARAMETER    :: GRHOT2MIN=1.D-30
       REAL(8)                 :: RHOT
       REAL(8)                 :: GRHOT2
@@ -4283,7 +4285,7 @@ END MODULE PERDEW_MODULE
       REAL(8)   ,INTENT(OUT)  :: VXC(5)
       REAL(8)   ,INTENT(OUT)  :: V2XC(5,5)
       REAL(8)   ,INTENT(OUT)  :: V3XC(5,5,5)
-      REAL(8)   ,PARAMETER    :: RHOMIN=1.D-5
+      REAL(8)   ,PARAMETER    :: RHOMIN=1.D-6
       REAL(8)   ,PARAMETER    :: GRHOT2MIN=1.D-30
       REAL(8)                 :: RHOT
       REAL(8)                 :: GRHOT2
@@ -5618,13 +5620,6 @@ PRINT*,'SHORTCUT FOR H0'
        T  =T_N*GRHO2
        T_G=-2.D0*T/G
        T_D=-7.D0/3.D0*T/RHOT
-       IF(T.LT.1.D-8) THEN
-         EPSC   =RHOT*E
-         EPSC_D =RHOT*E_D+E
-         EPSC_S =RHOT*E_S
-         EPSC_N =0.D0
-         RETURN
-       END IF
 !
 !      ================================================================
 !      == CALCULATE H0                                               ==
@@ -5756,24 +5751,6 @@ PRINT*,'SHORTCUT FOR H0'
        T_DG=-2.D0*T_D/G
        T_GG=-3.D0*T_G/G
        T_GN=-2.D0*T_N/G
-!
-!      ================================================================
-!      == SHORTCUT FOR SMALL T                                       ==
-!      ================================================================
-       IF(T.LT.1.D-8) THEN
-         EPSC   =RHOT*E
-         EPSC_D =RHOT*E_D+E
-         EPSC_S =RHOT*E_S
-         EPSC_N =0.D0
-         EPSC_DD=RHOT*E_DD+2.D0*E_D
-         EPSC_DS=RHOT*E_DS+E_S
-         EPSC_DN=0.D0
-         EPSC_SS=RHOT*E_SS
-         EPSC_SN=0.D0
-         EPSC_NN=0.D0
-         PRINT*,'SHORTCUT WITH SMALL T'
-         RETURN
-       END IF
 !
 !      ================================================================
 !      == CALCULATE H0                                               ==
@@ -5954,6 +5931,7 @@ END MODULE PBE_MODULE
          TINI=.FALSE.
        ELSE IF(ID.EQ.'BUGFIX1') THEN
          T_BUGFIX1=VAL
+         TINI=.FALSE.
        ELSE
          CALL ERROR$MSG('ID NOT RECOGNIZED')
          CALL ERROR$CHVAL('ID',ID)

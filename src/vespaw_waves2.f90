@@ -5115,18 +5115,18 @@ MODULE WAVESFIXRHO_MODULE
 END MODULE WAVESFIXRHO_MODULE
 !
 !      ...................................................................
-       SUBROUTINE WAVES_FIXRHOGET(NRL,NDIMD,LMRXX,NAT,QLM_,RHO_,DENMAT_)
+       SUBROUTINE WAVES_FIXRHOGET(NRL,NDIMD,LMRXX,LMNXX,NAT,QLM_,RHO_,DENMAT_)
        USE WAVESFIXRHO_MODULE 
        IMPLICIT NONE
-       INTEGER(4) ,INTENT(IN)  :: NRL,NDIMD,LMRXX,NAT
+       INTEGER(4) ,INTENT(IN)  :: NRL,NDIMD,LMRXX,LMNXX,NAT
        REAL(8)    ,INTENT(OUT) :: QLM_(LMRXX,NAT),RHO_(NRL,NDIMD)
-       COMPLEX(8) ,INTENT(OUT) :: DENMAT_(LMRXX,LMRXX,NDIMD,NAT)
+       COMPLEX(8) ,INTENT(OUT) :: DENMAT_(LMNXX,LMNXX,NDIMD,NAT)
 !     ********************************************************************
 
        IF (.NOT.ALLOCATED(QLM)) THEN
           ALLOCATE(QLM(LMRXX,NAT))
           ALLOCATE(RHO(NRL,NDIMD))
-          ALLOCATE(DENMAT(LMRXX,LMRXX,NDIMD,NAT))
+          ALLOCATE(DENMAT(LMNXX,LMNXX,NDIMD,NAT))
           CALL WAVES$FIXRHOREAD()
        END IF
        QLM_(:,:)=QLM(:,:)
@@ -5135,17 +5135,17 @@ END MODULE WAVESFIXRHO_MODULE
        END
 !
 !      .................................................................
-       SUBROUTINE WAVES_FIXRHOSET(NRL,NDIMD,LMRXX,NAT,QLM_,RHO_,DENMAT_)
+       SUBROUTINE WAVES_FIXRHOSET(NRL,NDIMD,LMRXX,LMNXX,NAT,QLM_,RHO_,DENMAT_)
        USE WAVESFIXRHO_MODULE 
        IMPLICIT NONE
-       INTEGER(4) ,INTENT(IN)  :: NRL,NDIMD,LMRXX,NAT
+       INTEGER(4) ,INTENT(IN)  :: NRL,NDIMD,LMRXX,LMNXX,NAT
        REAL(8)    ,INTENT(IN)  :: QLM_(LMRXX,NAT),RHO_(NRL,NDIMD)
-       COMPLEX(8) ,INTENT(IN)  :: DENMAT_(LMRXX,LMRXX,NDIMD,NAT)
+       COMPLEX(8) ,INTENT(IN)  :: DENMAT_(LMNXX,LMNXX,NDIMD,NAT)
 !      ******************************************************************
        IF (.NOT.ALLOCATED(QLM)) THEN
           ALLOCATE(QLM(LMRXX,NAT))
           ALLOCATE(RHO(NRL,NDIMD))
-          ALLOCATE(DENMAT(LMRXX,LMRXX,NDIMD,NAT))
+          ALLOCATE(DENMAT(LMNXX,LMNXX,NDIMD,NAT))
        END IF
        QLM(:,:)=QLM_(:,:)
        RHO(:,:)=RHO_(:,:)
@@ -5262,7 +5262,6 @@ END MODULE TOTALSPIN_MODULE
 !     == ACCUMULATE RESULT (REPORTED VIA WAVES$REPORTSPIN)            ==
 !     ==================================================================
       IF(THISTASK.EQ.1) THEN
-        IF (IKPT.EQ.1) TOTSPIN=0.D0 ! SUM UP TOTAL SPIN OVER K-POINTS
         TOTSPIN(1)=TOTSPIN(1)+REAL(CSUM,KIND=8)
         TOTSPIN(2)=TOTSPIN(2)+REAL(SPINX,KIND=8)
         TOTSPIN(3)=TOTSPIN(3)+REAL(SPINY,KIND=8)
@@ -5270,6 +5269,16 @@ END MODULE TOTALSPIN_MODULE
        END IF
        RETURN
        END SUBROUTINE WAVES_TOTALSPIN
+!
+!     ..................................................................
+      SUBROUTINE WAVES_TOTALSPINCOMBINE()
+      USE TOTALSPIN_MODULE, ONLY: TOTSPIN
+      USE MPE_MODULE
+      IMPLICIT NONE
+!     ******************************************************************
+      CALL MPE$COMBINE('~','+',TOTSPIN)
+      RETURN
+      END SUBROUTINE WAVES_TOTALSPINCOMBINE
 !
 !     ..................................................................
       SUBROUTINE WAVES$REPORTSPIN(NFIL)
