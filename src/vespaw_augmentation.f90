@@ -922,14 +922,17 @@ STOP
           L=INT(SQRT(REAL(LM-1,KIND=8))+1.D-5)
           CALL RADIAL$DERIVE(GID,NR,RHO(:,LM,ISPIN),DFDR)
           CALL RADIAL$VERLETD2(GID,NR,RHO(:,LM,ISPIN),D2FDR2)
-          LAPRHO(:,LM,ISPIN)=D2FDR2(:)+2.D0/R(:)*DFDR(:)
+          LAPRHO(2:,LM,ISPIN)=D2FDR2(2:)+2.D0/R(2:)*DFDR(2:)
           IF(L.GT.0) THEN
             LAPRHO(2:,LM,ISPIN)=LAPRHO(2:,LM,ISPIN) &
      &                         -DBLE(L*(L+1))/R(2:)**2*RHO(2:,LM,ISPIN)
-!           == SAME R(1)-DIVIDE-BY-ZERO GUARD PATTERN USED FOR VRHO IN ==
-!           == AUGMENTATION_XC (BELOW, "CORRECT FOR DIVERGENCE AT THE ==
-!           == ORIGIN") ========================================================
+          END IF
+          IF(R(1).LT.1.D-5) THEN
             LAPRHO(1,LM,ISPIN)=LAPRHO(2,LM,ISPIN)
+          ELSE
+            LAPRHO(1,LM,ISPIN)=D2FDR2(1)+2.D0/R(1)*DFDR(1)
+            IF(L.GT.0) LAPRHO(1,LM,ISPIN)=LAPRHO(1,LM,ISPIN) &
+     &                         -DBLE(L*(L+1))/R(1)**2*RHO(1,LM,ISPIN)
           END IF
         ENDDO
       ENDDO
@@ -1286,7 +1289,7 @@ STOP
             WORK2(:)=VGRHO(:,LM,ISPIN)*R(:)**2
             CALL RADIAL$DERIVE(GID,NR,WORK2,WORK1)
             WORK1(2:)=WORK1(2:)/R(2:)**2
-            WORK(1)=WORK(2)  ! AVOID DIVIDE BY ZERO
+            WORK1(1)=WORK1(2)  ! AVOID DIVIDE BY ZERO
 !           == ALTERNATIVES FINISHED
             VRHO(:,LM,ISPIN)=VRHO(:,LM,ISPIN)-WORK1(:)
           ENDDO
@@ -4473,11 +4476,17 @@ END MODULE SCAN_C_MODULE
        DO IS=1,2
          AUX(:)=EG(:,IS)*R(:)**2
          CALL RADIAL$DERIVE(GID,NR,AUX,AUX2)
-         V(:,IS)=EN(:,IS)-AUX2(:)/R(:)**2
+         V(2:,IS)=EN(2:,IS)-AUX2(2:)/R(2:)**2
+         IF(R(1).GE.1.D-5) V(1,IS)=EN(1,IS)-AUX2(1)/R(1)**2
          CALL RADIAL$DERIVE(GID,NR,EL(:,IS),AUX)
          AUX(:)=AUX(:)*R(:)**2
          CALL RADIAL$DERIVE(GID,NR,AUX,AUX2)
-         V(:,IS)=(V(:,IS)+AUX2(:)/R(:)**2)*FOURPI*Y0
+         V(2:,IS)=(V(2:,IS)+AUX2(2:)/R(2:)**2)*FOURPI*Y0
+         IF(R(1).LT.1.D-5) THEN
+           V(1,IS)=V(2,IS)
+         ELSE
+           V(1,IS)=(V(1,IS)+AUX2(1)/R(1)**2)*FOURPI*Y0
+         END IF
        ENDDO
        VUP(:)=V(:,1)
        VDN(:)=V(:,2)
@@ -4638,22 +4647,26 @@ END MODULE SCAN_C_MODULE
 !      ==  IMPLEMENTATION, VIA AUGMENTATION_SCAN_POINTWISE.            ==
 !      =================================================================
        IF(NDIMD.EQ.1) THEN
+         ALLOCATE(CUT(NR)); CUT(:)=1.D0
          RHOT_UP(:)=RHOIN(:,1,1)*Y0
          TAUT_UP(:)=TAUIN(:,1,1)*Y0
-         CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,.FALSE. &
+         CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,CUT,.FALSE. &
      &                                    ,FXC,VXCLOC_UP,VTAU_UP)
+         DEALLOCATE(CUT)
          VXC(:,1,1)=VXCLOC_UP(:)
          ALLOCATE(XCVTAU(NR,1,1))
          XCVTAU(:,1,1)=VTAU_UP(:)
        ELSE IF(NDIMD.EQ.2) THEN
+         ALLOCATE(CUT(NR)); CUT(:)=1.D0
          RHOT_UP(:)=(RHOIN(:,1,1)+RHOIN(:,1,2))*Y0   ! =2*RHO(SPIN UP)
          RHOT_DN(:)=(RHOIN(:,1,1)-RHOIN(:,1,2))*Y0   ! =2*RHO(SPIN DOWN)
          TAUT_UP(:)=(TAUIN(:,1,1)+TAUIN(:,1,2))*Y0
          TAUT_DN(:)=(TAUIN(:,1,1)-TAUIN(:,1,2))*Y0
-         CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,.FALSE. &
+         CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_UP,TAUT_UP,CUT,.FALSE. &
      &                                    ,FXC_UP,VXCLOC_UP,VTAU_UP)
-         CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_DN,TAUT_DN,.FALSE. &
+         CALL AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT_DN,TAUT_DN,CUT,.FALSE. &
      &                                    ,FXC_DN,VXCLOC_DN,VTAU_DN)
+         DEALLOCATE(CUT)
          FXC(:)=0.5D0*(FXC_UP(:)+FXC_DN(:))
          VXC(:,1,1)=0.5D0*(VXCLOC_UP(:)+VXCLOC_DN(:))
          VXC(:,1,2)=0.5D0*(VXCLOC_UP(:)-VXCLOC_DN(:))
@@ -4778,12 +4791,18 @@ END MODULE SCAN_C_MODULE
 !      == V = W E_RHO - DIV(W DE/DGRAD) + LAP(W DE/DLAP) ==================
        A(:)=W(:)*2.D0*GRHOT(:)*EG2(:)*R(:)**2
        CALL RADIAL$DERIVE(GID,NR,A,AUX)
-       VXC(:)=W(:)*ERHO(:)-AUX(:)/R(:)**2
+       VXC(2:)=W(2:)*ERHO(2:)-AUX(2:)/R(2:)**2
+       IF(R(1).GE.1.D-5) VXC(1)=W(1)*ERHO(1)-AUX(1)/R(1)**2
        B(:)=W(:)*ELAP(:)
-       CALL RADIAL$DERIVE(GID,NR,B,AUX)
-       AUX(:)=AUX(:)*R(:)**2
+       CALL RADIAL$DERIVE(GID,NR,B,AUX2)
+       AUX(:)=AUX2(:)*R(:)**2
        CALL RADIAL$DERIVE(GID,NR,AUX,AUX2)
-       VXC(:)=VXC(:)+AUX2(:)/R(:)**2
+       VXC(2:)=VXC(2:)+AUX2(2:)/R(2:)**2
+       IF(R(1).LT.1.D-5) THEN
+         VXC(1)=VXC(2)
+       ELSE
+         VXC(1)=VXC(1)+AUX2(1)/R(1)**2
+       END IF
        VXC(:)=VXC(:)*FOURPI*Y0
        RETURN
        END SUBROUTINE AUGMENTATION_SCANL_POINTWISE

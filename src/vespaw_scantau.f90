@@ -455,7 +455,7 @@ END MODULE SCANTAU_MODULE
 !**  DELIBERATELY, FOR CONSISTENCY WITH THAT ALREADY-ACCEPTED          **
 !**  PRODUCTION CONVENTION RATHER THAN INTRODUCING A NEW ONE.          **
 !***********************************************************************
-      SUBROUTINE AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT,TAU,TCORR,FXC,VXCLOC,VTAU)
+      SUBROUTINE AUGMENTATION_SCAN_POINTWISE(GID,NR,RHOT,TAU,CUT,TCORR,FXC,VXCLOC,VTAU)
       USE SCAN_X_MODULE, ONLY: SCAN_X_FX
       USE SCAN_C_MODULE, ONLY: SCAN_C_EPSC
       USE DEORB_ALPHA_MODULE, ONLY: DEORB_SQ
@@ -464,6 +464,7 @@ END MODULE SCANTAU_MODULE
       INTEGER(4),INTENT(IN) :: NR
       REAL(8)   ,INTENT(IN) :: RHOT(NR)   ! ACTUAL (Y0-SCALED) SPHERICAL DENSITY
       REAL(8)   ,INTENT(IN) :: TAU(NR)    ! REAL ONE-CENTER TAU, LM=1 (SPHERICAL) PART
+      REAL(8)   ,INTENT(IN) :: CUT(NR)    ! RADIAL WEIGHT (1 EVERYWHERE OR LMTO CUT)
       LOGICAL(4),INTENT(IN) :: TCORR      ! INCLUDE SCAN CORRELATION? CALLER-SUPPLIED
 !                                         ! (NOT DFT$GETL4('CORRELATION',...): THE
 !                                         ! PRODUCTION DOUBLE-COUNTING CALL FORCES THAT
@@ -478,13 +479,13 @@ END MODULE SCANTAU_MODULE
       REAL(8)   ,PARAMETER  :: RHOMIN=1.D-8
       REAL(8)                :: PI,Y0,FOURPI,CTF
       REAL(8)                :: RSFAC,KFFAC,KSFAC,TFAC
-      REAL(8)                :: GRHOT(NR)
+      REAL(8)                :: GRHOT(NR),R(NR),EG2(NR),AUX(NR),AUX2(NR)
       REAL(8)                :: S,ALPHA,EPSX,EPSC,EXCDENS,RS,T2
       REAL(8)                :: TAUW,TAUUNIF,DUMQ
       REAL(8)                :: RHOP,RHOM,SP,SM,ALPHAP,ALPHAM,EPSXP,EPSXM
       REAL(8)                :: EPSCP,EPSCM,RSP,RSM,T2P,T2M
       REAL(8)                :: EXCDENSP,EXCDENSM,TAUWP,TAUWM,TAUUNIFP,TAUUNIFM
-      REAL(8)                :: TAUP,TAUM,DRHO,DTAU
+      REAL(8)                :: TAUP,TAUM,DRHO,DTAU,DG2,G2,G2P,G2M
       INTEGER(4)              :: IR
 !     ******************************************************************
       PI=4.D0*ATAN(1.D0)
@@ -500,6 +501,8 @@ END MODULE SCANTAU_MODULE
       FXC(:)=0.D0
       VXCLOC(:)=0.D0
       VTAU(:)=0.D0
+      EG2(:)=0.D0
+      CALL RADIAL$R(GID,NR,R)
       CALL RADIAL$DERIVE(GID,NR,RHOT,GRHOT)
 !
 !     ==================================================================
@@ -560,7 +563,7 @@ END MODULE SCANTAU_MODULE
         END IF
         EXCDENSM=RHOM*(EPSXM+EPSCM)
 !
-        VXCLOC(IR)=(EXCDENSP-EXCDENSM)/(RHOP-RHOM)*Y0*FOURPI
+        VXCLOC(IR)=(EXCDENSP-EXCDENSM)/(RHOP-RHOM)*Y0*FOURPI*CUT(IR)
       ENDDO
 !
 !     ==================================================================
@@ -573,7 +576,7 @@ END MODULE SCANTAU_MODULE
         IF(RHOT(IR).LT.RHOMIN) CYCLE
         TAUUNIF=CTF*RHOT(IR)**(5.D0/3.D0)
         TAUW=GRHOT(IR)**2/(8.D0*RHOT(IR))
-        DTAU=MAX(1.D-6*ABS(TAU(IR)),1.D-10)
+        DTAU=MAX(1.D-6*ABS(TAU(IR)),1.D-10*TAUUNIF,1.D-30)
         TAUP=TAU(IR)+DTAU
         TAUM=TAU(IR)-DTAU
         CALL DEORB_SQ(RHOT(IR),GRHOT(IR)**2,0.D0,S,DUMQ)
@@ -596,7 +599,53 @@ END MODULE SCANTAU_MODULE
         IF(TCORR) CALL SCAN_C_EPSC(RS,S,T2,ALPHAM,EPSCM)
         EXCDENSM=RHOT(IR)*(EPSXM+EPSCM)
 !
-        VTAU(IR)=(EXCDENSP-EXCDENSM)/(TAUP-TAUM)*Y0*FOURPI
+        VTAU(IR)=(EXCDENSP-EXCDENSM)/(TAUP-TAUM)*Y0*FOURPI*CUT(IR)
       ENDDO
+!
+!     ==================================================================
+!     ==  GRADIENT POTENTIAL TERM: -1/R**2 D/DR(R**2 CUT 2 RHO' EG2)   ==
+!     ==================================================================
+      DO IR=1,NR
+        IF(RHOT(IR).LT.RHOMIN) CYCLE
+        TAUUNIF=CTF*RHOT(IR)**(5.D0/3.D0)
+        G2=GRHOT(IR)**2
+        DG2=MAX(1.D-6*G2,1.D-10*RHOT(IR)**(8.D0/3.D0),1.D-30)
+        G2P=G2+DG2
+        G2M=MAX(G2-DG2,0.D0)
+        TAUWP=G2P/(8.D0*RHOT(IR))
+        ALPHAP=MAX((TAU(IR)-TAUWP)/MAX(TAUUNIF,1.D-16),0.D0)
+        CALL DEORB_SQ(RHOT(IR),G2P,0.D0,SP,DUMQ)
+        CALL SCAN_X_FX(SP,ALPHAP,EPSXP)
+        EPSXP=EXFAC*RHOT(IR)**(1.D0/3.D0)*EPSXP
+        EPSCP=0.D0
+        IF(TCORR) THEN
+          RS=RSFAC/RHOT(IR)**(1.D0/3.D0)
+          T2P=TFAC*G2P*RHOT(IR)**(-7.D0/3.D0)
+          CALL SCAN_C_EPSC(RS,SP,T2P,ALPHAP,EPSCP)
+        END IF
+        EXCDENSP=RHOT(IR)*(EPSXP+EPSCP)
+!
+        TAUWM=G2M/(8.D0*RHOT(IR))
+        ALPHAM=MAX((TAU(IR)-TAUWM)/MAX(TAUUNIF,1.D-16),0.D0)
+        CALL DEORB_SQ(RHOT(IR),G2M,0.D0,SM,DUMQ)
+        CALL SCAN_X_FX(SM,ALPHAM,EPSXM)
+        EPSXM=EXFAC*RHOT(IR)**(1.D0/3.D0)*EPSXM
+        EPSCM=0.D0
+        IF(TCORR) THEN
+          T2M=TFAC*G2M*RHOT(IR)**(-7.D0/3.D0)
+          CALL SCAN_C_EPSC(RS,SM,T2M,ALPHAM,EPSCM)
+        END IF
+        EXCDENSM=RHOT(IR)*(EPSXM+EPSCM)
+!
+        EG2(IR)=(EXCDENSP-EXCDENSM)/(G2P-G2M)
+      ENDDO
+      AUX(:)=CUT(:)*2.D0*GRHOT(:)*EG2(:)*R(:)**2
+      CALL RADIAL$DERIVE(GID,NR,AUX,AUX2)
+      VXCLOC(2:)=VXCLOC(2:)-AUX2(2:)/R(2:)**2*Y0*FOURPI
+      IF(R(1).LT.1.D-5) THEN
+        VXCLOC(1)=VXCLOC(2)
+      ELSE
+        VXCLOC(1)=VXCLOC(1)-AUX2(1)/R(1)**2*Y0*FOURPI
+      END IF
       RETURN
       END
