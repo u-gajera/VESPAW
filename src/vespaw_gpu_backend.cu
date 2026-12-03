@@ -2086,7 +2086,23 @@ void vespaw_gpu_init(int mpirank, int mpisize, int *enabled_out, int *dev_id_out
     return;
   }
 
-  int dev = (mpirank >= 0) ? (mpirank % ndev) : 0;
+  int local_rank = (mpirank >= 0) ? mpirank : 0;
+  const char *lr_vars[4] = {
+      "OMPI_COMM_WORLD_LOCAL_RANK",
+      "SLURM_LOCALID",
+      "PMI_LOCAL_RANK",
+      "MV2_COMM_WORLD_LOCAL_RANK"};
+  for (int i = 0; i < 4; ++i) {
+    const char *v = getenv(lr_vars[i]);
+    if (v && v[0]) {
+      int parsed = atoi(v);
+      if (parsed >= 0) {
+        local_rank = parsed;
+        break;
+      }
+    }
+  }
+  int dev = local_rank % ndev;
   const char *env_dev = getenv("VESPAW_GPU_ID");
   if (env_dev && env_dev[0] && mpisize <= 1) {
     int parsed = atoi(env_dev);
@@ -2226,6 +2242,17 @@ void vespaw_gpu_init(int mpirank, int mpisize, int *enabled_out, int *dev_id_out
   g_gpu_enabled = 1;
   if (enabled_out) *enabled_out = 1;
   if (dev_id_out) *dev_id_out = dev;
+}
+
+void vespaw_gpu_get_thresholds(int *min_eig_out, int *min_gemm_kops_out) {
+  if (min_eig_out) *min_eig_out = g_min_eig_n;
+  if (min_gemm_kops_out) *min_gemm_kops_out = (int)(g_min_gemm_ops / 1024ULL);
+}
+
+void vespaw_gpu_set_thresholds(int min_eig, int min_gemm_kops) {
+  if (!g_gpu_enabled || g_gpu_force) return;
+  if (min_eig > 0) g_min_eig_n = min_eig;
+  if (min_gemm_kops >= 0) g_min_gemm_ops = (size_t)min_gemm_kops * 1024ULL;
 }
 
 void vespaw_gpu_shutdown(void) {
@@ -3760,6 +3787,7 @@ void vespaw_gpu_dav_set_ace(int ngl, int ndim, int nace, const void *h_xig) {
   }
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_dav.d_ace_xig, h_xig, need,
                                     cudaMemcpyHostToDevice, g_stream));
+  VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
   g_dav.n_ace = nace;
   g_dav.has_ace = 1;
 }
@@ -3795,7 +3823,11 @@ void vespaw_gpu_dav_ace_apply(int slot_out, int ncol, const void *h_a) {
   int nace = g_dav.n_ace;
   size_t ab = (size_t)nace * (size_t)ncol * sizeof(cuDoubleComplex);
   void *d_a = arena_get(SLOT_PRO_TMP1, ab);
-  VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_a, h_a, ab, cudaMemcpyHostToDevice, g_stream));
+  void *h_pin = pinned_get(ab);
+  memcpy(h_pin, h_a, ab);
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_a, h_pin, ab, cudaMemcpyHostToDevice, g_stream));
+  VESPAW_CUDA_CHECK(cudaEventRecord(g_dav_h2d_ev, g_stream));
+  g_dav_h2d_pending = 1;
   cuDoubleComplex neg_one = make_cuDoubleComplex(-1.0, 0.0);
   cuDoubleComplex one = make_cuDoubleComplex(1.0, 0.0);
   VESPAW_CUBLAS_CHECK(cublasZgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,

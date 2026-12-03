@@ -12,6 +12,8 @@ void vespaw_gpu_init(int mpirank, int mpisize, int *enabled_out, int *dev_id_out
 void vespaw_gpu_shutdown(void);
 int  vespaw_gpu_is_enabled(void);
 void vespaw_gpu_sync(void);
+void vespaw_gpu_get_thresholds(int *min_eig_out, int *min_gemm_kops_out);
+void vespaw_gpu_set_thresholds(int min_eig, int min_gemm_kops);
 
 /* Batch 1-D, slab-1-D, and 3-D complex double cuFFT wrappers (dir_sign: +1=GTOR, -1=RTOG). */
 void vespaw_gpu_fft_1d(int dir_sign, int len, int nfft, const void *h_in, void *h_out,

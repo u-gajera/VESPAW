@@ -4732,7 +4732,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       INTEGER(4)             :: LMNX
       INTEGER(4)             :: LMRX
       INTEGER(4)             :: NTASKS,THISTASK
-      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC,LXCH_MAX,LMXCOM_MAX
+      INTEGER(4)             :: LMRX_OF_SP(MAP%NSP),LMRXX_LOC
       REAL(8)                :: SVAR_CG
       COMPLEX(8),ALLOCATABLE :: DENMAT1(:,:)
 !     ******************************************************************
@@ -5108,7 +5108,7 @@ RETURN
         END IF
         DEALLOCATE(DH1,DOV1,DENMAT1,EDENMAT1)
       END IF
-      IF((.NOT.TTSCANDELOC.OR.(NAT/MAX(NTASKS,1)).GE.4).AND..NOT.TSPHEREDIAG &
+      IF((.NOT.TTSCANDELOC.OR.(NAT/MAX(NTASKS,1)).GE.16).AND..NOT.TSPHEREDIAG &
      &   .AND.(THISTASK+NTASKS.LE.NAT)) THEN
         LXCH_MAX=MAXVAL(MAP%LOX(:,:))
         LMXCOM_MAX=MAX(MAXVAL(LMRX_OF_SP),(2*LXCH_MAX+1)**2)

@@ -23,11 +23,12 @@
 !     **                                                                      **
 !     **************************************************************************
       USE CLOCK_MODULE
+      USE MPE_MODULE
       USE VESPAW_GPU_MODULE
       IMPLICIT NONE
       CHARACTER(32) :: DATIME
       INTEGER(4)    :: NFILO
-      INTEGER(4)    :: NTASKS,THISTASK
+      INTEGER(4)    :: NTASKS,THISTASK,IGPU_THRESH(2)
       LOGICAL       :: DEBUGWAIT
 !     **************************************************************************
 !
@@ -37,6 +38,11 @@
       CALL MPE$INIT
       CALL MPE$QUERY('~',NTASKS,THISTASK)
       CALL VESPAW$GPU_INIT(THISTASK-1,NTASKS)
+      IF(NTASKS.GT.1) THEN
+        CALL VESPAW$GPU_GET_THRESHOLDS(IGPU_THRESH(1),IGPU_THRESH(2))
+        CALL MPE$BROADCAST('~',1,IGPU_THRESH)
+        CALL VESPAW$GPU_SET_THRESHOLDS(IGPU_THRESH(1),IGPU_THRESH(2))
+      END IF
 !
 !     ==========================================================================
 !     == CONSISTENCY CHECKS OF THE CALLING SEQUENCY AND VERSION INFO          ==
