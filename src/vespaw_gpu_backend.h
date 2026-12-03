@@ -120,6 +120,9 @@ void vespaw_gpu_dav_begin(int ngl, int ngl_full, int ndim, int nb, int npro,
                           const int *minusg, const double *g2, const double *bucket,
                           const double *v, const void *h_psi, int *active_out);
 void vespaw_gpu_dav_set_tau(int ngl, int nrl, const double *h_gvec, const double *h_vtau);
+void vespaw_gpu_dav_set_ace(int ngl, int ndim, int nace, const void *h_xig);
+void vespaw_gpu_dav_ace_project(int slot_in, int ncol, void *h_apw);
+void vespaw_gpu_dav_ace_apply(int slot_out, int ncol, const void *h_a);
 void vespaw_gpu_dav_residual_norm(int nact, int npro, const double *h_eps,
                                   const void *h_oproj_negeps, double *h_rnorm2);
 void vespaw_gpu_dav_precond_compact(int nact_old, int nsurv, const int *h_surv_src,
@@ -144,6 +147,18 @@ void vespaw_gpu_force_nonlocal(int ngl, int ndim, int nbh, int nat, int npro,
                                const void *h_psi, const void *h_dedproj,
                                const int *h_pro_to_atom, double *h_force,
                                int *done_out);
+
+/* Batched GPU exact-exchange (FOCK_APPLYEXACT) pair-density FFT & comp. */
+void vespaw_gpu_fock_begin(int nrl, int ndim, int nb1, int nocc_total,
+                           const void *h_psir, int *active_out);
+void vespaw_gpu_fock_qbatch(int nglf, int nr1, int nr2, int nr3, int nstripelx,
+                            const int *igtostripe, const int *istripetoyz,
+                            int lmxctot, double gweight, const void *h_cg,
+                            const double *h_vker, int nm_q,
+                            const void *h_phir_q, const double *h_w_q,
+                            const double *h_g0_q, const void *h_qall_q,
+                            void *h_xall_q);
+void vespaw_gpu_fock_end(void *h_acc);
 
 #ifdef __cplusplus
 }

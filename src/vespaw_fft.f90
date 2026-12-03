@@ -1616,6 +1616,45 @@ END MODULE PLANEWAVE_MODULE
       RETURN
       END SUBROUTINE PLANEWAVE$GET_MINUSG
 
+      SUBROUTINE PLANEWAVE$GET_FFT_DIMS(NR1,NR2,NR3,NSTRIPELX,NTASKS)
+!     ******************************************************************
+!     **  RETURNS REAL-SPACE GRID DIMENSIONS AND STRIPE COUNT         **
+!     ******************************************************************
+      USE MPE_MODULE
+      USE PLANEWAVE_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(OUT) :: NR1,NR2,NR3,NSTRIPELX,NTASKS
+      INTEGER(4)             :: THISTASK
+!     ******************************************************************
+      CALL MPE$QUERY(THIS%CID,NTASKS,THISTASK)
+      NR1=THIS%NR1
+      NR2=THIS%NR2
+      NR3=THIS%NR3
+      NSTRIPELX=MAXVAL(THIS%NSTRIPELARR)
+      RETURN
+      END SUBROUTINE PLANEWAVE$GET_FFT_DIMS
+
+      SUBROUTINE PLANEWAVE$GET_FFT_MAPS(NGL,NSTRIPELX,IGTOSTRIPE,ISTRIPETOYZ)
+!     ******************************************************************
+!     **  COPIES FFT G-TO-STRIPE AND STRIPE-TO-YZ MAPS (NTASKS == 1)  **
+!     ******************************************************************
+      USE MPE_MODULE
+      USE PLANEWAVE_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)  :: NGL,NSTRIPELX
+      INTEGER(4),INTENT(OUT) :: IGTOSTRIPE(NGL),ISTRIPETOYZ(NSTRIPELX)
+      INTEGER(4)             :: NTASKS,THISTASK
+!     ******************************************************************
+      CALL MPE$QUERY(THIS%CID,NTASKS,THISTASK)
+      IF(NTASKS.NE.1.OR.NGL.NE.THIS%NGLARR(1).OR.NSTRIPELX.NE.MAXVAL(THIS%NSTRIPELARR)) THEN
+        CALL ERROR$MSG('INVALID SIZE OR TASK COUNT')
+        CALL ERROR$STOP('PLANEWAVE$GET_FFT_MAPS')
+      END IF
+      IGTOSTRIPE(1:NGL)=THIS%IGTOSTRIPE(1:NGL)
+      ISTRIPETOYZ(1:NSTRIPELX)=THIS%ISTRIPETOYZ(1:NSTRIPELX,1)
+      RETURN
+      END SUBROUTINE PLANEWAVE$GET_FFT_MAPS
+
       SUBROUTINE PLANEWAVE$STRUCTUREFACTOR(R,NGL,EIGR)
 !     ******************************************************************
 !     **                                                              **

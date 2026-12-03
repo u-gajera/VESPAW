@@ -81,6 +81,10 @@ TYPE FOCKQ_TYPE
   REAL(8)   ,ALLOCATABLE :: FG(:,:,:)    ! (NGL,0:LMAXCX,NSPF) SHAPE FT AT |K|
   REAL(8)   ,ALLOCATABLE :: FGD(:,:,:)   ! (NGL,0:LMAXCX,NSPF) D(FG)/D|K|
   COMPLEX(8),ALLOCATABLE :: EIGR(:,:)    ! (NGL,NATF) EXP(-I K R)
+  COMPLEX(8),ALLOCATABLE :: CG(:,:)      ! (NGL,LMXCTOT) PRECOMPUTED COMP. BASIS
+  INTEGER(4)             :: NSTRX=0      ! NSTRIPELX FOR CACHED FFT MAPS
+  INTEGER(4),ALLOCATABLE :: IG2S(:)      ! (NGL) CACHED FFT IGTOSTRIPE MAP
+  INTEGER(4),ALLOCATABLE :: IS2YZ(:)     ! (NSTRX) CACHED FFT ISTRIPETOYZ MAP
 END TYPE FOCKQ_TYPE
 !== ACE VECTORS OF ONE (K,SPIN) SET ============================================
 TYPE FOCKACE_TYPE
@@ -137,13 +141,16 @@ REAL(8)   ,POINTER     :: VKER(:)=>NULL()
 REAL(8)   ,POINTER     :: YLMGF(:,:)=>NULL()
 REAL(8)   ,POINTER     :: FGQ(:,:,:)=>NULL()
 COMPLEX(8),POINTER     :: EIGRF(:,:)=>NULL()
+COMPLEX(8),POINTER     :: CGQ(:,:)=>NULL()
 !== SPECIES AND ATOMS ==========================================================
 INTEGER(4)             :: NSPF=0
 TYPE(FOCKSP_TYPE),ALLOCATABLE :: SPF(:)
 INTEGER(4)             :: NATF=0
 INTEGER(4)             :: NPROF=0
+INTEGER(4)             :: LMXCTOT=0
 INTEGER(4),ALLOCATABLE :: ISPF(:)       ! (NATF) SPECIES
 INTEGER(4),ALLOCATABLE :: IPRO0F(:)     ! (NATF) FIRST PROJECTOR INDEX-1
+INTEGER(4),ALLOCATABLE :: LMX0F(:)      ! (NATF) FIRST COMP. LM INDEX-1
 !== SNAPSHOT OF THE OCCUPIED ORBITALS (PERIODIC PARTS, REAL SPACE) OF THE FULL =
 !== MESH (TIME-REVERSAL PARTNERS ADDED AS COMPLEX CONJUGATES) ==================
 INTEGER(4)             :: NSPINF=0
@@ -159,7 +166,7 @@ COMPLEX(8),ALLOCATABLE :: CPROJ(:,:,:)  ! (NPROD,NOCCXF,NSPINF) <P|PHI_S>, I+NPR
 REAL(8)                :: EXF=0.D0      ! LAST PLANE-WAVE FOCK ENERGY
 REAL(8)                :: EX1F=0.D0     ! LAST ONE-CENTER FOCK ENERGY (INCL. CV)
 REAL(8)                :: EXCVF=0.D0    ! LAST CORE-VALENCE FOCK ENERGY
-INTEGER(4),PARAMETER   :: NBLK=16       ! BANDS PER BATCHED FFT
+INTEGER(4),PARAMETER   :: NBLK=32       ! BANDS PER BATCHED FFT
 !== ADAPTIVELY COMPRESSED EXCHANGE (ACE, LIN, J.CHEM.THEORY COMPUT.12,2242(2016)) =
 !== V_X ~ -SUM_K |XI_K><XI_K|, XI = W L^{-H}, W=V_X PSI, -<PSI|W> = L L^H,       =
 !== BUILT ONCE PER ENERGY EVALUATION FROM ALL BANDS OF THE SET (EXACT ON THEIR   =
@@ -176,6 +183,7 @@ CONTAINS
         YLMGF=>QS(IQ)%YLM
         FGQ=>QS(IQ)%FG
         EIGRF=>QS(IQ)%EIGR
+        CGQ=>QS(IQ)%CG
         CALL PLANEWAVE$SELECT(QS(IQ)%ID)
         END SUBROUTINE FOCK_SELECTQ
 !       ........................................................................
@@ -479,6 +487,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       REAL(8)   ,INTENT(IN) :: RBAS(3,3)
       REAL(8)   ,INTENT(IN) :: EPW
@@ -983,21 +992,25 @@ END MODULE FOCK_MODULE
         CALL FOCK_SPECIES(ISP)
         LMAXCX=MAX(LMAXCX,SPF(ISP)%LMAXC)
       ENDDO
-      ALLOCATE(IPRO0F(NATF))
+      ALLOCATE(IPRO0F(NATF),LMX0F(NATF))
       NPROF=0
+      LMXCTOT=0
       DO IAT=1,NATF
         IPRO0F(IAT)=NPROF
         NPROF=NPROF+SPF(ISPF(IAT))%LMNX
+        LMX0F(IAT)=LMXCTOT
+        LMXCTOT=LMXCTOT+SPF(ISPF(IAT))%LMXC
       ENDDO
       LMXCX=(LMAXCX+1)**2
 !     == PER PAIR-DENSITY SET: Y_L(K), SHAPE TRANSFORMS AT |K|, STORAGE FOR  ==
-!     == THE STRUCTURE FACTORS (K=Q+G)                                      ==
+!     == THE STRUCTURE FACTORS (K=Q+G) AND COMBINED COMPENSATION BASIS      ==
       DO IQ=1,NQF
         NG=QS(IQ)%NGL
         ALLOCATE(QS(IQ)%YLM(NG,LMXCX))
         ALLOCATE(QS(IQ)%FG(NG,0:LMAXCX,NSPF))
         ALLOCATE(QS(IQ)%FGD(NG,0:LMAXCX,NSPF))
         ALLOCATE(QS(IQ)%EIGR(NG,NATF))
+        ALLOCATE(QS(IQ)%CG(NG,MAX(LMXCTOT,1)))
         CALL FOCK_QSHAPES(IQ)
       ENDDO
       RETURN
@@ -1111,7 +1124,8 @@ END MODULE FOCK_MODULE
       INTEGER(4),INTENT(IN) :: NPRO
       REAL(8)   ,INTENT(IN) :: R(3,NAT)
       COMPLEX(8),PARAMETER  :: CI=(0.D0,1.D0)
-      INTEGER(4)            :: IAT,IQ,IG
+      INTEGER(4)            :: IAT,IQ,IG,ISP,LMXC,LM,L,IC0,NGQ
+      COMPLEX(8)            :: CFAC
       REAL(8)               :: RBINV(3,3)
 !     **************************************************************************
       IF(.NOT.TINI) THEN
@@ -1132,12 +1146,26 @@ END MODULE FOCK_MODULE
       IF(.NOT.ALLOCATED(XPOSF)) ALLOCATE(XPOSF(3,NATF))
       CALL LIB$INVERTR8(3,RBASF,RBINV)
       XPOSF=MATMUL(RBINV,R)
-!     == STRUCTURE FACTORS EXP(-I(Q+G)R) OF ALL PAIR-DENSITY SETS ============
+!     == STRUCTURE FACTORS EXP(-I(Q+G)R) AND COMBINED COMPENSATION BASIS CG ==
       DO IQ=1,NQF
+        NGQ=QS(IQ)%NGL
         DO IAT=1,NATF
-          DO IG=1,QS(IQ)%NGL
+          ISP=ISPF(IAT)
+          LMXC=SPF(ISP)%LMXC
+          IC0=LMX0F(IAT)
+!$omp parallel do default(none) &
+!$omp shared(QS,R,IQ,IAT,NGQ,ISP,LMXC,IC0) &
+!$omp private(IG,LM,L,CFAC)
+          DO IG=1,NGQ
             QS(IQ)%EIGR(IG,IAT)=EXP(-CI*SUM(QS(IQ)%GVEC(:,IG)*R(:,IAT)))
+            DO LM=1,LMXC
+              L=INT(SQRT(REAL(LM-1,KIND=8)+1.D-6))
+              CFAC=(-CI)**L
+              QS(IQ)%CG(IG,IC0+LM)=QS(IQ)%EIGR(IG,IAT)*CFAC &
+     &                           *QS(IQ)%YLM(IG,LM)*QS(IQ)%FG(IG,L,ISP)
+            ENDDO
           ENDDO
+!$omp end parallel do
         ENDDO
       ENDDO
       IF(NDIM.NE.1.AND.(NDIM.NE.2.OR.NSPIN.NE.1)) THEN
@@ -1409,6 +1437,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       COMPLEX(8),INTENT(IN)  :: U(NRLF)
       COMPLEX(8),INTENT(OUT) :: FB(NR1F,NR2F,NR3F)
@@ -1512,6 +1541,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: ISPIN,IK,N0,N1
       COMPLEX(8),ALLOCATABLE:: FB(:,:,:),UR(:,:),CR(:,:),U(:,:),C(:,:)
@@ -1582,6 +1612,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4)            :: NTX,ITX,ISPIN,IT,I0,N,I
       INTEGER(4),ALLOCATABLE:: NOF(:)
@@ -1658,6 +1689,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
 !     **************************************************************************
       IF(.NOT.TON) RETURN
@@ -1691,6 +1723,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)  :: NAT
       LOGICAL(4),INTENT(IN)  :: TSTRESS
@@ -1808,8 +1841,16 @@ END MODULE FOCK_MODULE
         ENDDO
 !
 !       == FORCES AND SHAPE STRESS FROM Z OF THIS SET ===========================
+        DO IAT=1,NATF
+          FR(:)=0.D0
+          AUX(:)=0.D0
+        ENDDO
         IF(TSTRESS) CALL WAVES_STRAINEDYLM(NGLF,LMXCX,QS(IQ)%GVEC,YLMGF &
      &                                    ,SYLM(1:NGLF,:,:))
+!$omp parallel do default(none) &
+!$omp shared(NATF,ISPF,SPF,QS,IQ,NGLF,YLMGF,FGQ,Z,TSTRESS,GABS,GIJ,SYLM,FORCE) &
+!$omp private(IAT,ISP,LMXC,LM,L,CFAC,IG,CSVAR,SVAR,C,IJ,FR,AUX) &
+!$omp reduction(+:SSHP)
         DO IAT=1,NATF
           ISP=ISPF(IAT)
           LMXC=SPF(ISP)%LMXC
@@ -1817,7 +1858,7 @@ END MODULE FOCK_MODULE
           DO LM=1,LMXC
             L=INT(SQRT(REAL(LM-1,KIND=8)+1.D-6))
             CFAC=(-CI)**L
-            AUX(1:NGLF)=CFAC*EIGRF(:,IAT)*Z(1:NGLF,LM,IAT)
+            AUX(1:NGLF)=CFAC*QS(IQ)%EIGR(:,IAT)*Z(1:NGLF,LM,IAT)
             DO IG=1,NGLF
               CSVAR=AUX(IG)*FGQ(IG,L,ISP)*YLMGF(IG,LM)
 !             == -2 RE[(-I K) CSVAR] = -2 K IM(CSVAR) ===========================
@@ -1836,6 +1877,7 @@ END MODULE FOCK_MODULE
           ENDDO
           FORCE(:,IAT)=FORCE(:,IAT)+FR(:)
         ENDDO
+!$omp end parallel do
       ENDDO
 !
 !     == SUMS OVER THE G VECTORS ('K') AND THE PAIRS ('KX') ===================
@@ -1901,40 +1943,70 @@ END MODULE FOCK_MODULE
         SUBROUTINE PAIRBLOCK()
 !       == NB1 PAIRS (MB(K),N) OF THE SET IQ: PAIR DENSITIES, ENERGY, KERNEL  ==
 !       == STRESS AND ACCUMULATION OF Z                                       ==
-        INTEGER(4) :: KK,IG1,IS1,I1
-        REAL(8)    :: RHO2,CL
+        INTEGER(4) :: KK,IG1,IS1,I1,IR1
+        REAL(8)    :: RHO2,CL,EPAIRL,SV0L,SKERL(6)
+        COMPLEX(8) :: EG0K(NRLF)
         DO KK=1,NB1
-          RHOR(:,KK)=CONJG(PHIR(1:NRLF,MB(KK),ISPIN))*PHIR(1:NRLF,N,ISPIN)
-          DO IS1=2,NDIMF
-            I1=(IS1-1)*NRLF
-            RHOR(:,KK)=RHOR(:,KK)+CONJG(PHIR(I1+1:I1+NRLF,MB(KK),ISPIN)) &
-     &                           *PHIR(I1+1:I1+NRLF,N,ISPIN)
-          ENDDO
-          TPHASE=(MAXVAL(ABS(G0B(:,KK))).GT.0.5D0)
-          IF(TPHASE) THEN
+          IF(MAXVAL(ABS(G0B(:,KK))).GT.0.5D0) THEN
             CALL PLANEWAVE_EIKR(NR1F,NR2F,NR3F,NR1STARTF,NR1STARTF+NR1LF-1 &
-     &                         ,G0B(:,KK),EG0)
-            RHOR(:,KK)=RHOR(:,KK)*EG0(:)
+     &                         ,G0B(:,KK),EG0K)
+!$omp parallel do default(none) &
+!$omp shared(RHOR,PHIR,EG0K,KK,MB,N,ISPIN,NRLF,NDIMF) &
+!$omp private(IR1,IS1,I1)
+            DO IR1=1,NRLF
+              RHOR(IR1,KK)=CONJG(PHIR(IR1,MB(KK),ISPIN))*PHIR(IR1,N,ISPIN)
+              DO IS1=2,NDIMF
+                I1=(IS1-1)*NRLF
+                RHOR(IR1,KK)=RHOR(IR1,KK)+CONJG(PHIR(I1+IR1,MB(KK),ISPIN)) &
+     &                                   *PHIR(I1+IR1,N,ISPIN)
+              ENDDO
+              RHOR(IR1,KK)=RHOR(IR1,KK)*EG0K(IR1)
+            ENDDO
+!$omp end parallel do
+          ELSE
+!$omp parallel do default(none) &
+!$omp shared(RHOR,PHIR,KK,MB,N,ISPIN,NRLF,NDIMF) &
+!$omp private(IR1,IS1,I1)
+            DO IR1=1,NRLF
+              RHOR(IR1,KK)=CONJG(PHIR(IR1,MB(KK),ISPIN))*PHIR(IR1,N,ISPIN)
+              DO IS1=2,NDIMF
+                I1=(IS1-1)*NRLF
+                RHOR(IR1,KK)=RHOR(IR1,KK)+CONJG(PHIR(I1+IR1,MB(KK),ISPIN)) &
+     &                                   *PHIR(I1+IR1,N,ISPIN)
+              ENDDO
+            ENDDO
+!$omp end parallel do
           END IF
         ENDDO
         CALL PLANEWAVE$FFT('RTOG',NB1,NGLF,RHOG(1:NGLF,1:NB1),NRLF,RHOR(:,1:NB1))
         CALL FOCK_PAIRQ(NB1,MB(1:NB1),ISPIN,N,QL(1:NB1,:,:))
         CALL FOCK_ADDQL(NB1,QL(1:NB1,:,:),RHOG(1:NGLF,1:NB1))
+        EPAIRL=0.D0
+        SV0L=0.D0
+        SKERL(:)=0.D0
+!$omp parallel do default(none) &
+!$omp shared(NB1,NGLF,LAMB,GWEIGHTF,RHOG,VKER,TSTRESS,GABS,DVK,GIJ,VGL) &
+!$omp private(KK,IG1,CL,RHO2) &
+!$omp reduction(+:EPAIRL,SV0L,SKERL)
         DO KK=1,NB1
           CL=LAMB(KK)*GWEIGHTF
           DO IG1=1,NGLF
             RHO2=REAL(CONJG(RHOG(IG1,KK))*RHOG(IG1,KK),KIND=8)
-            EPAIR=EPAIR+CL*VKER(IG1)*RHO2
+            EPAIRL=EPAIRL+CL*VKER(IG1)*RHO2
             IF(TSTRESS) THEN
               IF(GABS(IG1).LT.1.D-5) THEN
-                SV0=SV0+CL*RHO2
+                SV0L=SV0L+CL*RHO2
               ELSE
-                SKER(:)=SKER(:)+CL*DVK(IG1)*RHO2*GIJ(:,IG1)
+                SKERL(:)=SKERL(:)+CL*DVK(IG1)*RHO2*GIJ(:,IG1)
               END IF
             END IF
             VGL(IG1,KK)=LAMB(KK)*CONJG(VKER(IG1)*RHOG(IG1,KK))
           ENDDO
         ENDDO
+!$omp end parallel do
+        EPAIR=EPAIR+EPAIRL
+        SV0=SV0+SV0L
+        SKER(:)=SKER(:)+SKERL(:)
         NPAIR=NPAIR+NB1
 !       == Z(G,(L,R)) += SUM_K VGL(G,K) QL(K,(L,R)) ============================
         CALL ZGEMM('N','N',NGLF,LMXCX*NATF,NB1,(1.D0,0.D0),VGL,NGLQX &
@@ -2030,29 +2102,24 @@ END MODULE FOCK_MODULE
       INTEGER(4),INTENT(IN)    :: NV
       COMPLEX(8),INTENT(IN)    :: QL(NV,(LMAXCX+1)**2,NATF)
       COMPLEX(8),INTENT(INOUT) :: RHOG(NGLF,NV)
-      COMPLEX(8),ALLOCATABLE   :: AUX(:,:)
-      COMPLEX(8),PARAMETER     :: CI=(0.D0,1.D0)
-      COMPLEX(8)               :: CFAC
-      INTEGER(4)               :: IAT,ISP,LMXC,LM,L,K
+      COMPLEX(8),ALLOCATABLE   :: QALL(:,:)
+      INTEGER(4)               :: IAT,ISP,LMXC,LM,K,IC0
 !     **************************************************************************
-      ALLOCATE(AUX(NGLF,NV))
+      IF(LMXCTOT.EQ.0.OR.NV.EQ.0.OR.NGLF.EQ.0) RETURN
+      ALLOCATE(QALL(LMXCTOT,NV))
       DO IAT=1,NATF
         ISP=ISPF(IAT)
         LMXC=SPF(ISP)%LMXC
-        AUX=(0.D0,0.D0)
-        DO LM=1,LMXC
-          L=INT(SQRT(REAL(LM-1,KIND=8)+1.D-6))
-          CFAC=(-CI)**L
-          DO K=1,NV
-            IF(QL(K,LM,IAT).EQ.(0.D0,0.D0)) CYCLE
-            AUX(:,K)=AUX(:,K)+CFAC*QL(K,LM,IAT)*YLMGF(:,LM)*FGQ(:,L,ISP)
+        IC0=LMX0F(IAT)
+        DO K=1,NV
+          DO LM=1,LMXC
+            QALL(IC0+LM,K)=QL(K,LM,IAT)
           ENDDO
         ENDDO
-        DO K=1,NV
-          RHOG(:,K)=RHOG(:,K)+EIGRF(:,IAT)*AUX(:,K)/GWEIGHTF
-        ENDDO
       ENDDO
-      DEALLOCATE(AUX)
+      CALL ZGEMM('N','N',NGLF,NV,LMXCTOT,CMPLX(1.D0/GWEIGHTF,0.D0,KIND=8) &
+     &          ,CGQ,NGLF,QALL,LMXCTOT,(1.D0,0.D0),RHOG,NGLF)
+      DEALLOCATE(QALL)
       RETURN
       END
 !
@@ -2128,6 +2195,90 @@ END MODULE FOCK_MODULE
       END
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE FOCK_BUILD_QALL(NV,ND,CM,PJ,QALL)
+!     **************************************************************************
+!     **  BUILDS PACKED MULTIPOLES QALL(IC0+LM,K) = Q_K^{IAT,LM}               **
+!     **************************************************************************
+      USE FOCK_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)  :: NV
+      INTEGER(4),INTENT(IN)  :: ND
+      COMPLEX(8),INTENT(IN)  :: CM(NPROF*ND)
+      COMPLEX(8),INTENT(IN)  :: PJ(NV,NPROF,ND)
+      COMPLEX(8),INTENT(OUT) :: QALL(MAX(LMXCTOT,1),NV)
+      COMPLEX(8),ALLOCATABLE :: MJL(:,:),QKL(:,:)
+      INTEGER(4)             :: IAT,ISP,LMNX,LMXC,I0,IC0,I,J,LM,IS,IC
+!     **************************************************************************
+      IF(LMXCTOT.EQ.0.OR.NV.EQ.0) RETURN
+      QALL(:,:)=(0.D0,0.D0)
+      DO IAT=1,NATF
+        ISP=ISPF(IAT)
+        LMNX=SPF(ISP)%LMNX
+        LMXC=SPF(ISP)%LMXC
+        I0=IPRO0F(IAT)
+        IC0=LMX0F(IAT)
+        ALLOCATE(MJL(LMNX,LMXC),QKL(NV,LMXC))
+        QKL=(0.D0,0.D0)
+        DO IS=1,ND
+          IC=I0+NPROF*(IS-1)
+          MJL=(0.D0,0.D0)
+          DO LM=1,LMXC
+            DO J=1,LMNX
+              DO I=1,LMNX
+                MJL(J,LM)=MJL(J,LM)+CONJG(CM(IC+I))*SPF(ISP)%T(I,J,LM)
+              ENDDO
+            ENDDO
+          ENDDO
+          QKL=QKL+MATMUL(PJ(:,I0+1:I0+LMNX,IS),MJL)
+        ENDDO
+        QALL(IC0+1:IC0+LMXC,1:NV)=TRANSPOSE(QKL)
+        DEALLOCATE(MJL,QKL)
+      ENDDO
+      RETURN
+      END
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE FOCK_ACCUM_HPROJ(NV,ND,CM,XALL,HPROJ)
+!     **************************************************************************
+!     **  ACCUMULATES HPROJ_KJ += SUM_{L,I} CM_I T_IJ^L XALL^{RL}_K           **
+!     **************************************************************************
+      USE FOCK_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)    :: NV
+      INTEGER(4),INTENT(IN)    :: ND
+      COMPLEX(8),INTENT(IN)    :: CM(NPROF*ND)
+      COMPLEX(8),INTENT(IN)    :: XALL(MAX(LMXCTOT,1),NV)
+      COMPLEX(8),INTENT(INOUT) :: HPROJ(NV,NPROF,ND)
+      COMPLEX(8),ALLOCATABLE   :: MJL(:,:)
+      INTEGER(4)               :: IAT,ISP,LMNX,LMXC,I0,IC0,I,J,LM,IS,IC
+!     **************************************************************************
+      IF(LMXCTOT.EQ.0.OR.NV.EQ.0) RETURN
+      DO IAT=1,NATF
+        ISP=ISPF(IAT)
+        LMNX=SPF(ISP)%LMNX
+        LMXC=SPF(ISP)%LMXC
+        I0=IPRO0F(IAT)
+        IC0=LMX0F(IAT)
+        ALLOCATE(MJL(LMNX,LMXC))
+        DO IS=1,ND
+          IC=I0+NPROF*(IS-1)
+          MJL=(0.D0,0.D0)
+          DO LM=1,LMXC
+            DO J=1,LMNX
+              DO I=1,LMNX
+                MJL(J,LM)=MJL(J,LM)+CM(IC+I)*SPF(ISP)%T(I,J,LM)
+              ENDDO
+            ENDDO
+          ENDDO
+          CALL ZGEMM('T','T',NV,LMNX,LMXC,(1.D0,0.D0),XALL(IC0+1,1),LMXCTOT &
+     &              ,MJL,LMNX,(1.D0,0.D0),HPROJ(1,I0+1,IS),NV)
+        ENDDO
+        DEALLOCATE(MJL)
+      ENDDO
+      RETURN
+      END
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
       SUBROUTINE FOCK_ADDCOMP(NV,ND,CM,PJ,RHOG)
 !     **************************************************************************
 !     **  ADDS THE COMPENSATION CHARGES OF THE PAIR DENSITIES                 **
@@ -2143,45 +2294,14 @@ END MODULE FOCK_MODULE
       COMPLEX(8),INTENT(IN)    :: CM(NPROF*ND)       ! <P|PHI_M>
       COMPLEX(8),INTENT(IN)    :: PJ(NV,NPROF,ND)    ! <P|PSI_K>
       COMPLEX(8),INTENT(INOUT) :: RHOG(NGLF,NV)
-      COMPLEX(8),ALLOCATABLE   :: MJL(:,:),QKL(:,:),AUX(:,:)
-      COMPLEX(8),PARAMETER     :: CI=(0.D0,1.D0)
-      COMPLEX(8)               :: CFAC
-      INTEGER(4)               :: IAT,ISP,LMNX,LMXC,I0,I,J,LM,L,K,IS,IC
+      COMPLEX(8),ALLOCATABLE   :: QALL(:,:)
 !     **************************************************************************
-      DO IAT=1,NATF
-        ISP=ISPF(IAT)
-        LMNX=SPF(ISP)%LMNX
-        LMXC=SPF(ISP)%LMXC
-        I0=IPRO0F(IAT)
-        ALLOCATE(MJL(LMNX,LMXC),QKL(NV,LMXC),AUX(NGLF,NV))
-        QKL=(0.D0,0.D0)
-        DO IS=1,ND
-          IC=I0+NPROF*(IS-1)
-!         == MJL(J,L)=SUM_I CONJG(CM_I) T_IJ^L ==
-          MJL=(0.D0,0.D0)
-          DO LM=1,LMXC
-            DO J=1,LMNX
-              DO I=1,LMNX
-                MJL(J,LM)=MJL(J,LM)+CONJG(CM(IC+I))*SPF(ISP)%T(I,J,LM)
-              ENDDO
-            ENDDO
-          ENDDO
-          QKL=QKL+MATMUL(PJ(:,I0+1:I0+LMNX,IS),MJL)
-        ENDDO
-        AUX=(0.D0,0.D0)
-        DO LM=1,LMXC
-          L=INT(SQRT(REAL(LM-1,KIND=8)+1.D-6))
-          CFAC=(-CI)**L
-          DO K=1,NV
-            IF(QKL(K,LM).EQ.(0.D0,0.D0)) CYCLE
-            AUX(:,K)=AUX(:,K)+CFAC*QKL(K,LM)*YLMGF(:,LM)*FGQ(:,L,ISP)
-          ENDDO
-        ENDDO
-        DO K=1,NV
-          RHOG(:,K)=RHOG(:,K)+EIGRF(:,IAT)*AUX(:,K)/GWEIGHTF
-        ENDDO
-        DEALLOCATE(MJL,QKL,AUX)
-      ENDDO
+      IF(LMXCTOT.EQ.0.OR.NV.EQ.0.OR.NGLF.EQ.0) RETURN
+      ALLOCATE(QALL(LMXCTOT,NV))
+      CALL FOCK_BUILD_QALL(NV,ND,CM,PJ,QALL)
+      CALL ZGEMM('N','N',NGLF,NV,LMXCTOT,CMPLX(1.D0/GWEIGHTF,0.D0,KIND=8) &
+     &          ,CGQ,NGLF,QALL,LMXCTOT,(1.D0,0.D0),RHOG,NGLF)
+      DEALLOCATE(QALL)
       RETURN
       END
 !
@@ -2198,53 +2318,26 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)    :: NV
       INTEGER(4),INTENT(IN)    :: ND
       COMPLEX(8),INTENT(IN)    :: CM(NPROF*ND)
       COMPLEX(8),INTENT(IN)    :: WG(NGLF,NV)
       COMPLEX(8),INTENT(INOUT) :: HPROJ(NV,NPROF,ND)
-      COMPLEX(8),ALLOCATABLE   :: X(:,:,:),AUX(:)
-      COMPLEX(8),PARAMETER     :: CI=(0.D0,1.D0)
-      INTEGER(4)               :: IAT,ISP,LMNX,LMXC,I0,I,J,LM,L,K,LMXCX,IS,IC
+      COMPLEX(8),ALLOCATABLE   :: XALL(:,:)
 !     **************************************************************************
-      LMXCX=(LMAXCX+1)**2
-      ALLOCATE(X(NV,LMXCX,NATF))
-      ALLOCATE(AUX(NGLF))
-      X=(0.D0,0.D0)
-      DO IAT=1,NATF
-        ISP=ISPF(IAT)
-        LMXC=SPF(ISP)%LMXC
-        DO K=1,NV
-          AUX(:)=WG(:,K)*CONJG(EIGRF(:,IAT))
-          DO LM=1,LMXC
-            L=INT(SQRT(REAL(LM-1,KIND=8)+1.D-6))
-            X(K,LM,IAT)=CI**L*SUM(AUX(:)*YLMGF(:,LM)*FGQ(:,L,ISP))
-          ENDDO
-        ENDDO
-      ENDDO
-      CALL MPE$COMBINE('K','+',X)
-      DO IAT=1,NATF
-        ISP=ISPF(IAT)
-        LMNX=SPF(ISP)%LMNX
-        LMXC=SPF(ISP)%LMXC
-        I0=IPRO0F(IAT)
-        DO IS=1,ND
-          IC=I0+NPROF*(IS-1)
-          DO LM=1,LMXC
-            DO J=1,LMNX
-              DO I=1,LMNX
-                IF(SPF(ISP)%T(I,J,LM).EQ.0.D0) CYCLE
-                DO K=1,NV
-                  HPROJ(K,I0+J,IS)=HPROJ(K,I0+J,IS) &
-     &                     +CM(IC+I)*SPF(ISP)%T(I,J,LM)*X(K,LM,IAT)
-                ENDDO
-              ENDDO
-            ENDDO
-          ENDDO
-        ENDDO
-      ENDDO
-      DEALLOCATE(X,AUX)
+      IF(LMXCTOT.EQ.0.OR.NV.EQ.0) RETURN
+      ALLOCATE(XALL(LMXCTOT,NV))
+      IF(NGLF.GT.0) THEN
+        CALL ZGEMM('C','N',LMXCTOT,NV,NGLF,(1.D0,0.D0),CGQ,NGLF,WG,NGLF &
+     &            ,(0.D0,0.D0),XALL,LMXCTOT)
+      ELSE
+        XALL(:,:)=(0.D0,0.D0)
+      END IF
+      CALL MPE$COMBINE('K','+',XALL)
+      CALL FOCK_ACCUM_HPROJ(NV,ND,CM,XALL,HPROJ)
+      DEALLOCATE(XALL)
       RETURN
       END
 !
@@ -2259,6 +2352,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       REAL(8)   ,INTENT(OUT) :: EX
       COMPLEX(8),ALLOCATABLE :: RHOR(:,:)
@@ -2340,6 +2434,10 @@ END MODULE FOCK_MODULE
 !     **  EACH COMPONENT S RECEIVES -W U_MS P_Q.                              **
 !     **************************************************************************
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED &
+     &                             ,VESPAW$GPU_FOCK_BEGIN &
+     &                             ,VESPAW$GPU_FOCK_QBATCH &
+     &                             ,VESPAW$GPU_FOCK_END
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN)    :: GSETID
       INTEGER(4)  ,INTENT(IN)    :: ISPIN
@@ -2360,11 +2458,14 @@ END MODULE FOCK_MODULE
       COMPLEX(8)  ,ALLOCATABLE   :: HPJ(:,:,:)
       COMPLEX(8)  ,ALLOCATABLE   :: PJB(:,:,:)
       COMPLEX(8)  ,ALLOCATABLE   :: EG0(:)
-      INTEGER(4)  ,ALLOCATABLE   :: IQOFM(:)
-      REAL(8)     ,ALLOCATABLE   :: G0OFM(:,:)
-      INTEGER(4)                 :: IB0,NB1,K,M,NGLQX,IQ,I,IS,I1
+      INTEGER(4)  ,ALLOCATABLE   :: IQOFM(:),MLIST(:)
+      REAL(8)     ,ALLOCATABLE   :: G0OFM(:,:),W_Q(:),G0_Q(:,:)
+      COMPLEX(8)  ,ALLOCATABLE   :: PHIR_Q(:,:),QALL_Q(:,:,:),XALL_Q(:,:,:)
+      INTEGER(4)                 :: IB0,NB1,K,M,NGLQX,IQ,I,IS,I1,IR,IG
+      INTEGER(4)                 :: NR1_Q,NR2_Q,NR3_Q,NSTRX_Q,NTASKS_Q
+      INTEGER(4)                 :: NM_Q,IM,LMXC_DIM
       REAL(8)                    :: W,XK(3),D(3),XQ(3),G0(3),G0LAST(3)
-      LOGICAL(4)                 :: TPHASE
+      LOGICAL(4)                 :: TPHASE,TFOCK_GPU
 !     **************************************************************************
       IF(.NOT.TON) RETURN
       IF(ISPIN.GT.NSPINF) RETURN
@@ -2402,6 +2503,9 @@ END MODULE FOCK_MODULE
           CALL ERROR$STOP('FOCK_APPLYEXACT')
         END IF
       ENDDO
+      CALL PLANEWAVE$SELECT(QS(1)%ID)
+      CALL PLANEWAVE$GET_FFT_DIMS(NR1_Q,NR2_Q,NR3_Q,NSTRX_Q,NTASKS_Q)
+      LMXC_DIM=MAX(LMXCTOT,1)
       NGLQX=MAXVAL(QS(:)%NGL)
       ALLOCATE(PSIR(NRLD,NBLK))
       ALLOCATE(ACC(NRLD,NBLK))
@@ -2424,49 +2528,113 @@ END MODULE FOCK_MODULE
         ENDDO
         ACC(:,1:NB1)=(0.D0,0.D0)
         HPJ(1:NB1,:,:)=(0.D0,0.D0)
-        G0LAST=1.D9
-        DO M=1,NOCC(ISPIN)
-          W=-AEXX*WOCC(M,ISPIN)
-          G0=G0OFM(:,M)
-          TPHASE=(MAXVAL(ABS(G0)).GT.0.5D0)
-          IF(TPHASE.AND.MAXVAL(ABS(G0-G0LAST)).GT.0.5D0) THEN
-            CALL PLANEWAVE_EIKR(NR1F,NR2F,NR3F,NR1STARTF,NR1STARTF+NR1LF-1,G0,EG0)
-            G0LAST=G0
-          END IF
-          DO K=1,NB1
-            RHOR(:,K)=CONJG(PHIR(1:NRLF,M,ISPIN))*PSIR(1:NRLF,K)
-            DO IS=2,NDIM
-              I1=(IS-1)*NRLF
-              RHOR(:,K)=RHOR(:,K)+CONJG(PHIR(I1+1:I1+NRLF,M,ISPIN))*PSIR(I1+1:I1+NRLF,K)
+        TFOCK_GPU=.FALSE.
+        IF(NTASKS_Q.EQ.1.AND.VESPAW$GPU_ENABLED().AND.NRLF.EQ.NR1_Q*NR2_Q*NR3_Q) THEN
+          CALL VESPAW$GPU_FOCK_BEGIN(NRLF,NDIM,NB1,NOCC(ISPIN),PSIR(:,1:NB1) &
+     &                              ,TFOCK_GPU)
+        END IF
+        IF(TFOCK_GPU) THEN
+          DO IQ=1,NQF
+            NM_Q=COUNT(IQOFM(1:NOCC(ISPIN)).EQ.IQ)
+            IF(NM_Q.EQ.0) CYCLE
+            CALL FOCK_SELECTQ(IQ)
+            IF(.NOT.ALLOCATED(QS(IQ)%IG2S)) THEN
+              CALL PLANEWAVE$GET_FFT_DIMS(NR1_Q,NR2_Q,NR3_Q,QS(IQ)%NSTRX &
+     &                                   ,NTASKS_Q)
+              ALLOCATE(QS(IQ)%IG2S(NGLF),QS(IQ)%IS2YZ(QS(IQ)%NSTRX))
+              CALL PLANEWAVE$GET_FFT_MAPS(NGLF,QS(IQ)%NSTRX,QS(IQ)%IG2S &
+     &                                   ,QS(IQ)%IS2YZ)
+            END IF
+            ALLOCATE(MLIST(NM_Q),PHIR_Q(NRLD,NM_Q),W_Q(NM_Q),G0_Q(3,NM_Q))
+            ALLOCATE(QALL_Q(LMXC_DIM,NB1,NM_Q),XALL_Q(LMXC_DIM,NB1,NM_Q))
+            IM=0
+            DO M=1,NOCC(ISPIN)
+              IF(IQOFM(M).NE.IQ) CYCLE
+              IM=IM+1
+              MLIST(IM)=M
+              PHIR_Q(:,IM)=PHIR(:,M,ISPIN)
+              W_Q(IM)=-AEXX*WOCC(M,ISPIN)
+              G0_Q(:,IM)=G0OFM(:,M)
+              IF(LMXCTOT.GT.0) THEN
+                CALL FOCK_BUILD_QALL(NB1,NDIM,CPROJ(:,M,ISPIN) &
+     &                              ,PJB(1:NB1,:,:),QALL_Q(:,:,IM))
+              END IF
             ENDDO
-            IF(TPHASE) RHOR(:,K)=RHOR(:,K)*EG0(:)
+            CALL VESPAW$GPU_FOCK_QBATCH(NGLF,NR1_Q,NR2_Q,NR3_Q,QS(IQ)%NSTRX &
+     &                                 ,QS(IQ)%IG2S,QS(IQ)%IS2YZ,LMXCTOT &
+     &                                 ,GWEIGHTF,CGQ,VKER,NM_Q,PHIR_Q,W_Q &
+     &                                 ,G0_Q,QALL_Q,XALL_Q,NRLF,NDIM,NB1)
+            IF(LMXCTOT.GT.0) THEN
+              DO IM=1,NM_Q
+                CALL FOCK_ACCUM_HPROJ(NB1,NDIM,W_Q(IM)*CPROJ(:,MLIST(IM),ISPIN) &
+     &                               ,XALL_Q(:,:,IM),HPJ(1:NB1,:,:))
+              ENDDO
+            END IF
+            DEALLOCATE(MLIST,PHIR_Q,W_Q,G0_Q,QALL_Q,XALL_Q)
           ENDDO
-!         == PAIR DENSITY WITH COMPENSATION CHARGES -> POTENTIAL W(Q+G) =======
-          CALL FOCK_SELECTQ(IQOFM(M))
-          CALL PLANEWAVE$FFT('RTOG',NB1,NGLF,RHOG(1:NGLF,1:NB1),NRLF,RHOR(:,1:NB1))
-          CALL FOCK_ADDCOMP(NB1,NDIM,CPROJ(:,M,ISPIN),PJB(1:NB1,:,:) &
-     &                     ,RHOG(1:NGLF,1:NB1))
-          DO K=1,NB1
-            RHOG(1:NGLF,K)=RHOG(1:NGLF,K)*VKER(:)
-          ENDDO
-!         == PROJECTOR PART (FROM THE COMPENSATION CHARGES) ====================
-          CALL FOCK_COMPPROJ(NB1,NDIM,W*CPROJ(:,M,ISPIN),RHOG(1:NGLF,1:NB1) &
-     &                      ,HPJ(1:NB1,:,:))
-!         == PLANE-WAVE PART ===================================================
-          CALL PLANEWAVE$FFT('GTOR',NB1,NGLF,RHOG(1:NGLF,1:NB1),NRLF,RHOR(:,1:NB1))
-          IF(TPHASE) THEN
+          CALL VESPAW$GPU_FOCK_END(NRLF,NDIM,NB1,ACC(:,1:NB1))
+        ELSE
+          G0LAST=1.D9
+          DO M=1,NOCC(ISPIN)
+            W=-AEXX*WOCC(M,ISPIN)
+            G0=G0OFM(:,M)
+            TPHASE=(MAXVAL(ABS(G0)).GT.0.5D0)
+            IF(TPHASE.AND.MAXVAL(ABS(G0-G0LAST)).GT.0.5D0) THEN
+              CALL PLANEWAVE_EIKR(NR1F,NR2F,NR3F,NR1STARTF,NR1STARTF+NR1LF-1,G0,EG0)
+              G0LAST=G0
+            END IF
+!$omp parallel do default(none) &
+!$omp shared(NB1,NRLF,NDIM,PHIR,PSIR,M,ISPIN,TPHASE,EG0,RHOR) &
+!$omp private(K,IR,IS,I1)
             DO K=1,NB1
-              RHOR(:,K)=RHOR(:,K)*CONJG(EG0(:))
+              DO IR=1,NRLF
+                RHOR(IR,K)=CONJG(PHIR(IR,M,ISPIN))*PSIR(IR,K)
+                DO IS=2,NDIM
+                  I1=(IS-1)*NRLF
+                  RHOR(IR,K)=RHOR(IR,K)+CONJG(PHIR(I1+IR,M,ISPIN))*PSIR(I1+IR,K)
+                ENDDO
+                IF(TPHASE) RHOR(IR,K)=RHOR(IR,K)*EG0(IR)
+              ENDDO
             ENDDO
-          END IF
-          DO K=1,NB1
-            DO IS=1,NDIM
-              I1=(IS-1)*NRLF
-              ACC(I1+1:I1+NRLF,K)=ACC(I1+1:I1+NRLF,K) &
-     &                           +W*PHIR(I1+1:I1+NRLF,M,ISPIN)*RHOR(:,K)
+!$omp end parallel do
+!           == PAIR DENSITY WITH COMPENSATION CHARGES -> POTENTIAL W(Q+G) =====
+            CALL FOCK_SELECTQ(IQOFM(M))
+            CALL PLANEWAVE$FFT('RTOG',NB1,NGLF,RHOG(1:NGLF,1:NB1),NRLF,RHOR(:,1:NB1))
+            CALL FOCK_ADDCOMP(NB1,NDIM,CPROJ(:,M,ISPIN),PJB(1:NB1,:,:) &
+     &                       ,RHOG(1:NGLF,1:NB1))
+!$omp parallel do default(none) &
+!$omp shared(NB1,NGLF,RHOG,VKER) &
+!$omp private(K,IG)
+            DO K=1,NB1
+              DO IG=1,NGLF
+                RHOG(IG,K)=RHOG(IG,K)*VKER(IG)
+              ENDDO
             ENDDO
+!$omp end parallel do
+!           == PROJECTOR PART (FROM THE COMPENSATION CHARGES) ==================
+            CALL FOCK_COMPPROJ(NB1,NDIM,W*CPROJ(:,M,ISPIN),RHOG(1:NGLF,1:NB1) &
+     &                        ,HPJ(1:NB1,:,:))
+!           == PLANE-WAVE PART =================================================
+            CALL PLANEWAVE$FFT('GTOR',NB1,NGLF,RHOG(1:NGLF,1:NB1),NRLF,RHOR(:,1:NB1))
+!$omp parallel do default(none) &
+!$omp shared(NB1,NRLF,NDIM,RHOR,TPHASE,EG0,ACC,W,PHIR,M,ISPIN) &
+!$omp private(K,IR,IS,I1)
+            DO K=1,NB1
+              IF(TPHASE) THEN
+                DO IR=1,NRLF
+                  RHOR(IR,K)=RHOR(IR,K)*CONJG(EG0(IR))
+                ENDDO
+              END IF
+              DO IS=1,NDIM
+                I1=(IS-1)*NRLF
+                DO IR=1,NRLF
+                  ACC(I1+IR,K)=ACC(I1+IR,K)+W*PHIR(I1+IR,M,ISPIN)*RHOR(IR,K)
+                ENDDO
+              ENDDO
+            ENDDO
+!$omp end parallel do
           ENDDO
-        ENDDO
+        END IF
         CALL PLANEWAVE$SELECT(GSETID)
         DO IS=1,NDIM
           I1=(IS-1)*NRLF
@@ -2497,6 +2665,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN)    :: GSETID
       INTEGER(4)  ,INTENT(IN)    :: ISPIN
@@ -2511,6 +2680,7 @@ END MODULE FOCK_MODULE
       COMPLEX(8)  ,ALLOCATABLE   :: A(:,:),PT(:,:),HT(:,:)
       INTEGER(4)                 :: N,IK,IS,I
       REAL(8)                    :: GWEIGHT,XK(3)
+      LOGICAL(4)                 :: TDONE
 !     **************************************************************************
       IF(.NOT.TON) RETURN
       IF(ISPIN.GT.NSPINF) RETURN
@@ -2543,15 +2713,25 @@ END MODULE FOCK_MODULE
         ENDDO
       ENDDO
 !     == A(K,J) = <XI_K|PSI_J> =================================================
-      CALL ZGEMM('C','N',N,NBH,NGL*NDIM,(1.D0,0.D0),ACES(IK,ISPIN)%XIG,NGL*NDIM &
-     &          ,PSI,NGL*NDIM,(0.D0,0.D0),A,N)
+      CALL VESPAW$GPU_ZGEMM('C','N',N,NBH,NGL*NDIM,(1.D0,0.D0) &
+     &                     ,ACES(IK,ISPIN)%XIG,NGL*NDIM,PSI,NGL*NDIM &
+     &                     ,(0.D0,0.D0),A,N,TDONE)
+      IF(.NOT.TDONE) THEN
+        CALL ZGEMM('C','N',N,NBH,NGL*NDIM,(1.D0,0.D0) &
+     &            ,ACES(IK,ISPIN)%XIG,NGL*NDIM,PSI,NGL*NDIM,(0.D0,0.D0),A,N)
+      END IF
       A=A*GWEIGHT
       CALL MPE$COMBINE('K','+',A)
       CALL ZGEMM('C','N',N,NBH,NPRO*NDIM,(1.D0,0.D0),ACES(IK,ISPIN)%XIP,NPRO*NDIM &
      &          ,PT,NPRO*NDIM,(1.D0,0.D0),A,N)
 !     == HPSI -= XI_PW A, HPROJ -= XI_P A ========================================
-      CALL ZGEMM('N','N',NGL*NDIM,NBH,N,(-1.D0,0.D0),ACES(IK,ISPIN)%XIG,NGL*NDIM &
-     &          ,A,N,(1.D0,0.D0),HPSI,NGL*NDIM)
+      CALL VESPAW$GPU_ZGEMM('N','N',NGL*NDIM,NBH,N,(-1.D0,0.D0) &
+     &                     ,ACES(IK,ISPIN)%XIG,NGL*NDIM,A,N &
+     &                     ,(1.D0,0.D0),HPSI,NGL*NDIM,TDONE)
+      IF(.NOT.TDONE) THEN
+        CALL ZGEMM('N','N',NGL*NDIM,NBH,N,(-1.D0,0.D0) &
+     &            ,ACES(IK,ISPIN)%XIG,NGL*NDIM,A,N,(1.D0,0.D0),HPSI,NGL*NDIM)
+      END IF
       CALL ZGEMM('N','N',NPRO*NDIM,NBH,N,(-1.D0,0.D0),ACES(IK,ISPIN)%XIP,NPRO*NDIM &
      &          ,A,N,(0.D0,0.D0),HT,NPRO*NDIM)
       DO IS=1,NDIM
@@ -2577,6 +2757,7 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN) :: GSETID
       INTEGER(4)  ,INTENT(IN) :: ISPIN
@@ -2595,6 +2776,7 @@ END MODULE FOCK_MODULE
       COMPLEX(8)  ,ALLOCATABLE:: M(:,:)
       REAL(8)                 :: GWEIGHT,ASYM,XK(3)
       INTEGER(4)              :: INFO,N,IK
+      LOGICAL(4)              :: TDONE
 !     **************************************************************************
       IF(.NOT.TON) RETURN
       IF(NOCC(ISPIN).EQ.0) RETURN
@@ -2615,8 +2797,12 @@ END MODULE FOCK_MODULE
       CALL PLANEWAVE$GETR8('GWEIGHT',GWEIGHT)
       CALL PLANEWAVE$GETR8A('XK',3,XK)
       ALLOCATE(M(NB,NB))
-      CALL ZGEMM('C','N',NB,NB,NGL*NDIM,(1.D0,0.D0),UG,NGL*NDIM,VG,NGL*NDIM &
-     &          ,(0.D0,0.D0),M,NB)
+      CALL VESPAW$GPU_ZGEMM('C','N',NB,NB,NGL*NDIM,(1.D0,0.D0),UG,NGL*NDIM &
+     &                     ,VG,NGL*NDIM,(0.D0,0.D0),M,NB,TDONE)
+      IF(.NOT.TDONE) THEN
+        CALL ZGEMM('C','N',NB,NB,NGL*NDIM,(1.D0,0.D0),UG,NGL*NDIM &
+     &            ,VG,NGL*NDIM,(0.D0,0.D0),M,NB)
+      END IF
       M=M*GWEIGHT
       CALL MPE$COMBINE('K','+',M)
       CALL ZGEMM('C','N',NB,NB,NPRO*NDIM,(1.D0,0.D0),UP,NPRO*NDIM,VP,NPRO*NDIM &
@@ -2740,8 +2926,8 @@ END MODULE FOCK_MODULE
       COMPLEX(8),INTENT(INOUT) :: DH(LMNXX,LMNXX,NDIMD,NAT)
       REAL(8)   ,INTENT(OUT)   :: E1
       COMPLEX(8),ALLOCATABLE   :: D(:,:,:),V(:,:,:)
-      COMPLEX(8)               :: CSVAR,ECHK,CSCV
-      REAL(8)                  :: ECV
+      COMPLEX(8)               :: CSVAR,ECHK,CSCV,ECHKL
+      REAL(8)                  :: ECV,E1L
       INTEGER(4)               :: IAT,ISP,LMNX,IS,NS,I,J,K,L
       LOGICAL(4),SAVE          :: TCHECKREAD=.FALSE.
       LOGICAL(4),SAVE          :: TCHECK=.FALSE.
@@ -2766,6 +2952,10 @@ END MODULE FOCK_MODULE
       END IF
       ECHK=(0.D0,0.D0)
       ECV=0.D0
+!$omp parallel do default(none) &
+!$omp shared(NAT,ISPF,SPF,TCV,AEXX,DENMAT,DH,NDIMD) &
+!$omp private(IAT,ISP,LMNX,CSCV,I,K,D,V,NS,IS,CSVAR,J,L,E1L,ECHKL) &
+!$omp reduction(+:E1,ECV,ECHK)
       DO IAT=1,NAT
         ISP=ISPF(IAT)
         LMNX=SPF(ISP)%LMNX
@@ -2781,8 +2971,12 @@ END MODULE FOCK_MODULE
           ECV=ECV+REAL(CSCV,KIND=8)
         END IF
         IF(NDIMD.EQ.4) THEN
+          E1L=0.D0
+          ECHKL=(0.D0,0.D0)
           CALL FOCK_ONECENTERNC(LMNX,ISP,DENMAT(1:LMNX,1:LMNX,:,IAT) &
-     &                         ,DH(1:LMNX,1:LMNX,:,IAT),E1,ECHK)
+     &                         ,DH(1:LMNX,1:LMNX,:,IAT),E1L,ECHKL)
+          E1=E1+E1L
+          ECHK=ECHK+ECHKL
           CYCLE
         END IF
         ALLOCATE(D(LMNX,LMNX,2),V(LMNX,LMNX,2))
@@ -2833,6 +3027,7 @@ END MODULE FOCK_MODULE
         ENDDO
         DEALLOCATE(D,V)
       ENDDO
+!$omp end parallel do
       EXCVF=ECV
       E1=E1+ECV
       EX1F=E1
@@ -3287,5 +3482,67 @@ END MODULE FOCK_MODULE
         ENDDO
       ENDDO
       DEALLOCATE(Q,W)
+      RETURN
+      END
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE FOCK$QUERY_ACE(GSETID,ISPIN,NGL,NACE)
+!     **************************************************************************
+!     **  RETURNS NUMBER OF ACE VECTORS AVAILABLE FOR (GSETID,ISPIN) (0 IF OFF)**
+!     **************************************************************************
+      USE FOCK_MODULE
+      IMPLICIT NONE
+      CHARACTER(*),INTENT(IN)  :: GSETID
+      INTEGER(4)  ,INTENT(IN)  :: ISPIN
+      INTEGER(4)  ,INTENT(IN)  :: NGL
+      INTEGER(4)  ,INTENT(OUT) :: NACE
+      INTEGER(4)               :: IK,N
+      REAL(8)                  :: XK(3)
+      CHARACTER(32)            :: OLDID
+!     **************************************************************************
+      NACE=0
+      IF(.NOT.TON.OR..NOT.TACE) RETURN
+      IF(ISPIN.GT.NSPINF) RETURN
+      IF(NOCC(ISPIN).EQ.0) RETURN
+      IF(.NOT.ALLOCATED(ACES)) RETURN
+      CALL PLANEWAVE$GETCH('ID',OLDID)
+      CALL PLANEWAVE$SELECT(GSETID)
+      CALL PLANEWAVE$GETR8A('XK',3,XK)
+      IK=FOCK_FINDK(XK,NKSETF,XKSETF)
+      IF(IK.GT.0) THEN
+        N=ACES(IK,ISPIN)%N
+        IF(ACES(IK,ISPIN)%NGL.EQ.NGL.AND.N.GT.0) NACE=N
+      END IF
+      IF(LEN_TRIM(OLDID).GT.0) CALL PLANEWAVE$SELECT(TRIM(OLDID))
+      RETURN
+      END
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE FOCK$GET_ACE(GSETID,ISPIN,NGL,NDIM,NPRO,NACE,XIG,XIP)
+!     **************************************************************************
+!     **  COPIES ACE VECTORS (XIG, XIP) FOR (GSETID,ISPIN)                    **
+!     **************************************************************************
+      USE FOCK_MODULE
+      IMPLICIT NONE
+      CHARACTER(*),INTENT(IN)  :: GSETID
+      INTEGER(4)  ,INTENT(IN)  :: ISPIN
+      INTEGER(4)  ,INTENT(IN)  :: NGL,NDIM,NPRO,NACE
+      COMPLEX(8)  ,INTENT(OUT) :: XIG(NGL*NDIM,NACE)
+      COMPLEX(8)  ,INTENT(OUT) :: XIP(NPRO*NDIM,NACE)
+      INTEGER(4)               :: IK
+      REAL(8)                  :: XK(3)
+      CHARACTER(32)            :: OLDID
+!     **************************************************************************
+      CALL PLANEWAVE$GETCH('ID',OLDID)
+      CALL PLANEWAVE$SELECT(GSETID)
+      CALL PLANEWAVE$GETR8A('XK',3,XK)
+      IK=FOCK_FINDK(XK,NKSETF,XKSETF)
+      IF(IK.LE.0.OR.ACES(IK,ISPIN)%N.NE.NACE.OR.ACES(IK,ISPIN)%NGL.NE.NGL) THEN
+        CALL ERROR$MSG('ACE STATE MISMATCH')
+        CALL ERROR$STOP('FOCK$GET_ACE')
+      END IF
+      XIG(:,:)=ACES(IK,ISPIN)%XIG(:,1:NACE)
+      XIP(:,:)=ACES(IK,ISPIN)%XIP(:,1:NACE)
+      IF(LEN_TRIM(OLDID).GT.0) CALL PLANEWAVE$SELECT(TRIM(OLDID))
       RETURN
       END

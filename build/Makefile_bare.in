@@ -1068,6 +1068,7 @@ endif
  VDW_MODULE.mod : ${OBJDIR}/vespaw_vdw.o
  ## file:src/vespaw_fock.f90
  ${OBJDIR}/vespaw_fock.o  :  MPE_MODULE.mod
+ ${OBJDIR}/vespaw_fock.o  :  VESPAW_GPU_MODULE.mod
  FOCK_MODULE.mod :  ${OBJDIR}/vespaw_fock.o
  ## file:src/vespaw_onsite.f90
  ${OBJDIR}/vespaw_onsite.o : PERIODICTABLE_MODULE.mod
