@@ -487,7 +487,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       REAL(8)   ,INTENT(IN) :: RBAS(3,3)
       REAL(8)   ,INTENT(IN) :: EPW
@@ -1153,7 +1152,7 @@ END MODULE FOCK_MODULE
           ISP=ISPF(IAT)
           LMXC=SPF(ISP)%LMXC
           IC0=LMX0F(IAT)
-!$omp parallel do default(none) &
+!$omp parallel do if(NGQ.GE.32768) default(none) &
 !$omp shared(QS,R,IQ,IAT,NGQ,ISP,LMXC,IC0) &
 !$omp private(IG,LM,L,CFAC)
           DO IG=1,NGQ
@@ -1437,7 +1436,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       COMPLEX(8),INTENT(IN)  :: U(NRLF)
       COMPLEX(8),INTENT(OUT) :: FB(NR1F,NR2F,NR3F)
@@ -1541,7 +1539,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: ISPIN,IK,N0,N1
       COMPLEX(8),ALLOCATABLE:: FB(:,:,:),UR(:,:),CR(:,:),U(:,:),C(:,:)
@@ -1612,7 +1609,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4)            :: NTX,ITX,ISPIN,IT,I0,N,I
       INTEGER(4),ALLOCATABLE:: NOF(:)
@@ -1689,7 +1685,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
 !     **************************************************************************
       IF(.NOT.TON) RETURN
@@ -1723,7 +1718,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)  :: NAT
       LOGICAL(4),INTENT(IN)  :: TSTRESS
@@ -1847,7 +1841,7 @@ END MODULE FOCK_MODULE
         ENDDO
         IF(TSTRESS) CALL WAVES_STRAINEDYLM(NGLF,LMXCX,QS(IQ)%GVEC,YLMGF &
      &                                    ,SYLM(1:NGLF,:,:))
-!$omp parallel do default(none) &
+!$omp parallel do if(NATF.GE.8) default(none) &
 !$omp shared(NATF,ISPF,SPF,QS,IQ,NGLF,YLMGF,FGQ,Z,TSTRESS,GABS,GIJ,SYLM,FORCE) &
 !$omp private(IAT,ISP,LMXC,LM,L,CFAC,IG,CSVAR,SVAR,C,IJ,FR,AUX) &
 !$omp reduction(+:SSHP)
@@ -1950,7 +1944,7 @@ END MODULE FOCK_MODULE
           IF(MAXVAL(ABS(G0B(:,KK))).GT.0.5D0) THEN
             CALL PLANEWAVE_EIKR(NR1F,NR2F,NR3F,NR1STARTF,NR1STARTF+NR1LF-1 &
      &                         ,G0B(:,KK),EG0K)
-!$omp parallel do default(none) &
+!$omp parallel do if(NRLF.GE.32768) default(none) &
 !$omp shared(RHOR,PHIR,EG0K,KK,MB,N,ISPIN,NRLF,NDIMF) &
 !$omp private(IR1,IS1,I1)
             DO IR1=1,NRLF
@@ -1964,7 +1958,7 @@ END MODULE FOCK_MODULE
             ENDDO
 !$omp end parallel do
           ELSE
-!$omp parallel do default(none) &
+!$omp parallel do if(NRLF.GE.32768) default(none) &
 !$omp shared(RHOR,PHIR,KK,MB,N,ISPIN,NRLF,NDIMF) &
 !$omp private(IR1,IS1,I1)
             DO IR1=1,NRLF
@@ -1984,7 +1978,7 @@ END MODULE FOCK_MODULE
         EPAIRL=0.D0
         SV0L=0.D0
         SKERL(:)=0.D0
-!$omp parallel do default(none) &
+!$omp parallel do if(NB1*NGLF.GE.65536) default(none) &
 !$omp shared(NB1,NGLF,LAMB,GWEIGHTF,RHOG,VKER,TSTRESS,GABS,DVK,GIJ,VGL) &
 !$omp private(KK,IG1,CL,RHO2) &
 !$omp reduction(+:EPAIRL,SV0L,SKERL)
@@ -2318,7 +2312,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)    :: NV
       INTEGER(4),INTENT(IN)    :: ND
@@ -2352,7 +2345,6 @@ END MODULE FOCK_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE FOCK_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ZGEMM
       IMPLICIT NONE
       REAL(8)   ,INTENT(OUT) :: EX
       COMPLEX(8),ALLOCATABLE :: RHOR(:,:)
@@ -2583,7 +2575,7 @@ END MODULE FOCK_MODULE
               CALL PLANEWAVE_EIKR(NR1F,NR2F,NR3F,NR1STARTF,NR1STARTF+NR1LF-1,G0,EG0)
               G0LAST=G0
             END IF
-!$omp parallel do default(none) &
+!$omp parallel do if(NB1*NRLF.GE.65536) default(none) &
 !$omp shared(NB1,NRLF,NDIM,PHIR,PSIR,M,ISPIN,TPHASE,EG0,RHOR) &
 !$omp private(K,IR,IS,I1)
             DO K=1,NB1
@@ -2602,7 +2594,7 @@ END MODULE FOCK_MODULE
             CALL PLANEWAVE$FFT('RTOG',NB1,NGLF,RHOG(1:NGLF,1:NB1),NRLF,RHOR(:,1:NB1))
             CALL FOCK_ADDCOMP(NB1,NDIM,CPROJ(:,M,ISPIN),PJB(1:NB1,:,:) &
      &                       ,RHOG(1:NGLF,1:NB1))
-!$omp parallel do default(none) &
+!$omp parallel do if(NB1*NGLF.GE.65536) default(none) &
 !$omp shared(NB1,NGLF,RHOG,VKER) &
 !$omp private(K,IG)
             DO K=1,NB1
@@ -2616,7 +2608,7 @@ END MODULE FOCK_MODULE
      &                        ,HPJ(1:NB1,:,:))
 !           == PLANE-WAVE PART =================================================
             CALL PLANEWAVE$FFT('GTOR',NB1,NGLF,RHOG(1:NGLF,1:NB1),NRLF,RHOR(:,1:NB1))
-!$omp parallel do default(none) &
+!$omp parallel do if(NB1*NRLF.GE.65536) default(none) &
 !$omp shared(NB1,NRLF,NDIM,RHOR,TPHASE,EG0,ACC,W,PHIR,M,ISPIN) &
 !$omp private(K,IR,IS,I1)
             DO K=1,NB1
@@ -2952,7 +2944,7 @@ END MODULE FOCK_MODULE
       END IF
       ECHK=(0.D0,0.D0)
       ECV=0.D0
-!$omp parallel do default(none) &
+!$omp parallel do if(NAT.GE.8) default(none) &
 !$omp shared(NAT,ISPF,SPF,TCV,AEXX,DENMAT,DH,NDIMD) &
 !$omp private(IAT,ISP,LMNX,CSCV,I,K,D,V,NS,IS,CSVAR,J,L,E1L,ECHKL) &
 !$omp reduction(+:E1,ECV,ECHK)
