@@ -644,3 +644,33 @@ Extended testing (`16/16` unique regression cases: `si_hybrid`, `si_tscan`, `si8
     - **Multi-k-point (`NKPT >= 4`):** **~200–400 atoms × 4× k-mesh throughput** (same per-GPU memory ceiling as 1 H100 since each k-group holds full `NB x NGL`, running 4 k-groups concurrently).
     - **Single-Gamma (`NKPT = 1`):** Currently capped at single-H100 GPU capacity (`NTASKS_K = 1`); would unlock **~500–800+ atoms** across 320 GB HBM once Roadmap Step 4.1 (CUDA-aware MPI/NCCL distributed Davidson & FFT) is implemented.
 
+### 7.8 Full-Capacity Head-to-Head Benchmark: DGX Spark GB10 vs. 20-Core CPU (`si8` → `si216`, `2026-12-03`)
+
+To find the exact CPU and GB10 limits at full hardware capacity (20 ARM cores, 119 GiB unified RAM), we first tuned CPU-only `si64` (`VESPAW_USE_GPU=0`, 5 steps):
+- `OMP_NUM_THREADS=10, OPENBLAS_NUM_THREADS=10`: **`35.93 s`** (`7.19 s/step`) — **fastest CPU setting** (eliminates 20+20 OpenMP/OpenBLAS thread oversubscription)
+- `OMP_NUM_THREADS=20, OPENBLAS_NUM_THREADS=20`: `42.19 s` (`8.44 s/step`)
+- `mpirun -np 4, OMP=5, OPENBLAS=1`: `87.26 s` (`17.45 s/step`, single-thread BLAS bottleneck)
+- `OMP_NUM_THREADS=20, OPENBLAS_NUM_THREADS=1`: `108.91 s` (`21.78 s/step`)
+
+Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `CDUAL=2.0`, `PBE`, `DAV+VARIATIONAL`, `OMP=10, OPENBLAS=10`):
+
+| Supercell (`NB`) | Mode (`it`) | Total Wall Time | `TIMESTEP` (`DAV`) | Pre-SCF Setup | Peak RSS RAM | GPU SM (`avg / peak`) & Pwr | `procache` VRAM | Total Energy Diff vs CPU |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`si8`** (8 at, `NB=24`) | CPU Max (15 it) | `1.70 s` | — (`1.23 s`) | — | `339 MB` | `0%`, `4.0 W` | — | ref (`-857.70858803 eV`) |
+| **`si8`** (8 at, `NB=24`) | GPU Auto (15 it) | **`1.07 s`** (**`1.59x`**) | — (`0.53 s`) | — | `1063 MB` | `6% / 21%`, `9.6 W` | `3.7 MB` | `0.00e+00 eV` (auto CPU `ZHEEVD`) |
+| **`si8`** (8 at, `NB=24`) | GPU Forced (15 it) | `1.53 s` | — (`0.51 s`) | — | `1043 MB` | `9% / 21%`, `11.5 W` | `3.7 MB` | `0.00e+00 eV` |
+| **`si64`** (64 at, `NB=144`) | CPU Max (19 it) | `142.74 s` | — (`123.33 s`) | — | `1153 MB` | `0.2%`, `5.0 W` | — | ref (`-6936.63019397 eV`) |
+| **`si64`** (64 at, `NB=144`) | GPU Auto (19 it) | **`34.30 s`** (**`4.16x`**) | — (`27.21 s`) | — | `1128 MB` | `71.1% / 95%`, `21.3 W` | `232.0 MB` | `0.00e+00 eV` |
+| **`si128`** (128 at, `NB=280`) | CPU Max (5 st) | `206.27 s` | — (`151.99 s`) | `~54 s` | `3159 MB` | `0.4%`, `5.4 W` | — | ref |
+| **`si128`** (128 at, `NB=280`) | GPU Auto (5 st) | **`53.88 s`** (**`3.83x`**) | — (`37.46 s`) | `~16 s` | `1479 MB` | `80.9% / 96%`, `22.7 W` | `927.4 MB` | `1.7e-6 eV` (`6.3e-8 Ha`) |
+| **`si216`** (216 at, `NB=472`) | CPU Max (3 st) | `420.14 s` | `276.14 s` (`257.94 s`) | `144.0 s` | `7946 MB` | `0.4%`, `5.6 W` | — | ref (`-21296.76614310 eV`) |
+| **`si216`** (216 at, `NB=472`) | GPU Auto (3 st) | **`138.49 s`** (**`3.03x`**) | `85.99 s` (`78.80 s`) | `52.5 s` | `2393 MB` | **`86.5% / 96%`**, `23.2 W` | `2637.9 MB` | `0.00e+00 eV` |
+
+**Where Each Hardware Architecture Hits Its Wall:**
+1. **20-Core CPU (`OMP=10, OPENBLAS=10`):** Already impractical for SCF/MD by **128–216 atoms** (`41.3 s/step` on `si128`; `92.0 s/step` + `144 s` cold-start init on `si216`, i.e., **~30+ min** per 20-step SCF), bottlenecked by `PLANEWAVE__FFT` (`42.4%`), `WAVES_ADDPRO`/`PROJECTIONS` (`27.5%`), and `7.95 GB` host RSS even at `216` atoms.
+2. **DGX Spark GB10 (`48` SMs, `pro_budget=4096 MB`):** Stays fast through **128–216 atoms** (`28.7 s/step` inside `TIMESTEP` on `si216`, `~3.0x–4.2x` over optimized CPU), then encounters **three GB10-specific bottlenecks past ~216–280 atoms**:
+   - **FP64 Compute Saturation (~460 GFLOP/s):** At `86.5%` avg / `96%` peak GPU SM occupancy on `si216`, GB10's FP64 units are saturated; runtime grows rapidly as $O(N^3)$ (whereas an 80 GB H100 with ~34–67 TFLOP/s FP64 resolves this directly).
+   - **Default `pro_budget=4096 MB` Ceiling:** `procache` scales $O(N^2)$ (`232 MB` -> `927 MB` -> `2638 MB` from 64 -> 128 -> 216 atoms) and crosses the `4096 MB` default cap around **~270–280 Si atoms** unless overridden via `VESPAW_GPU_PROCACHE_MB` (still well within 119 GiB unified memory).
+   - **Pre-SCF Cold-Start Setup & Sub-`min_eig` CPU Eigensolve:** `si216` spends `52.5 s` in host initialization before step 1, and `NB=472 < min_eig=640` still leaves `DSYEVD` on CPU.
+
+
