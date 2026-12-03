@@ -143,3 +143,14 @@ All existing VESPAW regression baselines (`testsuite/*/expected.json`, e.g. `si_
 - **Suite 1 (Default Hybrid, `OMP_NUM_THREADS=8`):** `pbe_atom`, `si8_gamma`, `si_pbe`, `si_tscan`, `si_soc`, `symmetry_si`, `si_relax`, `h2o_dipole` — **`8/8 PASS`**.
 - **`si_forces` A/B verification:** `VESPAW_USE_GPU=0`, default hybrid, and `VESPAW_GPU_FORCE=1` agree to `1e-11 Ha` (`-216.77734448 eV`, `force:SI2:x = -0.01383385416`).
 - **`si64` forces:** CPU `Maximum force = 0.00211331 eV/A` == GPU `0.00211331 eV/A`.
+
+---
+
+## 5. Post-Cycle-6 Extensions (PR 7–9), Audit Fixes, Multi-GPU Scaling & System Capacity
+
+See [GPU_OPTIMIZATION.md](GPU_OPTIMIZATION.md#74-smart-device-class--startup-auto-tuner-vespaw_gpu_autotune) (Sections `7.4–7.7`) for full engineering details and benchmarks. Summary:
+
+- **PR 7 (`pr7-smart-gpu-autotuner`, `e913ca2`):** Startup device classification (`datacenter_fp64`, `integrated`, `discrete_lowfp64`) + ~50 ms cached `DSYEVD`/`ZGEMM` micro-benchmark (`$HOME/.vespaw/gpu_autotune_v1.cache`), with MPI local-rank GPU binding and rank-0 threshold broadcast (`vespaw.f90`).
+- **PR 8 (`pr8-opt-mgga-tscan`, `47f2b51`):** Orbital-tau meta-GGA (`TSCANDELOC`) inside 5-buffer GPU Davidson + thread-local `VTAU` in `AUGMENTATION$SPHERE` + OpenMP `WAVES$SPHERE` (`si_tscan` `1/1 PASS`, `dav_sweeps=1792`, exact `-216.08975081 eV`; `si_r2scan` `1/1 PASS`).
+- **PR 9 (`pr9-opt-fock-gpu-openmp`, `a4f6688`, `e1740bf`, `20ecc73`):** Precomputed compensation matrix `CG` + BLAS3 `ZGEMM`, GPU ACE inside `TDAV_GPU`, GPU-batched exact exchange (`FOCK_APPLYEXACT` `6.26 s -> 1.65 s` on `si_hybrid/pbe0_sym`), work-size-guarded OpenMP (`FOCK__FORCE` bare-shell CPU `48.55 s -> 4.85 s`, `si_hybrid` `1/1 PASS`), plus async H2D ACE sync (`compute-sanitizer --tool memcheck`: `0 errors`), small-cell `TSCANDELOC` `WAVES$SPHERE` threshold tuning (`nio_tscan` `2.35 s -> 1.24 s/step`), and `16/16` extended regression cases + 2-rank MPI parity verified.
+- **4×H100 Scaling & Atom Capacity:** Multi-k-point runs (`NKPT >= 4`) scale near-linearly (~3.5×–4×) via 1 GPU per `'K'`-group with zero custom load-balancer overhead needed; single-Gamma supercells (`NKPT = 1`) run on 1 GPU today (~64–200 atoms practical on GB10, ~200–400 atoms on 80 GB H100, and up to ~400–600 light-atom cells by VRAM limit) until a distributed CUDA-aware/NCCL single-Gamma backend is added.
