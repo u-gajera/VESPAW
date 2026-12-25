@@ -357,6 +357,8 @@
 !     **  COLLECTS INTERNAL ARRAYS                                    **
 !     ******************************************************************
       USE POTENTIAL_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED &
+     &                             ,VESPAW$GPU_INVALIDATE_GSET
       IMPLICIT NONE
       REAL(8)   ,INTENT(IN) :: RBAS(3,3)
       REAL(8)   ,ALLOCATABLE:: GVEC(:,:)
@@ -424,6 +426,7 @@
       ENDDO
       DEALLOCATE(G2)
       DEALLOCATE(GVEC)
+      IF(VESPAW$GPU_ENABLED()) CALL VESPAW$GPU_INVALIDATE_GSET()
       CALL PLANEWAVE$SELECT(PLANEWAVESELECTION)
                               CALL TRACE$POP
       RETURN
@@ -1137,20 +1140,32 @@
       REAL(8)                 :: PI,Y0
       INTEGER(4)              :: IG,ISP,IAT,I,J
       REAL(8)                 :: FORCE1(3)
-      REAL(8)                 :: STRESS1(3,3)
+      REAL(8)                 :: STRESS1(3,3),STRESS_L(3,3)
       COMPLEX(8)              :: CSVAR
+      REAL(8)                 :: GBAS_SF(3,3),KVEC_SF(3)
+      INTEGER(4)              :: NR1_SF,NR2_SF,NR3_SF
+      INTEGER(4),ALLOCATABLE  :: IGVEC_SF(:,:)
 !     ******************************************************************
       PI=4.D0*ATAN(1.D0)
       Y0=1.D0/SQRT(4.D0*PI)
       CALL GBASS(RBAS,GBAS,CELLVOL)
       FORCE(:,:)=0.D0
       STRESS(:,:)=0.D0
-      FORCE1(:)=0.D0
-      STRESS1(:,:)=0.D0      
+      IF(NAT.LE.0.OR.NGL.LE.0) RETURN
+      ALLOCATE(IGVEC_SF(3,NGL))
+      CALL PLANEWAVE$SF_GETMETA(NGL,GBAS_SF,KVEC_SF,NR1_SF,NR2_SF,NR3_SF,IGVEC_SF)
+!$omp parallel default(shared) &
+!$omp private(IAT,ISP,EIGR,IG,CSVAR,SVAR,SVAR1,I,J,FORCE1,STRESS1,STRESS_L) &
+!$omp if(NAT.GT.1.AND.NGL*NAT.GE.32768)
       ALLOCATE(EIGR(NGL))
+      STRESS_L(:,:)=0.D0
+!$omp do schedule(static)
       DO IAT=1,NAT
         ISP=ISPECIES(IAT)
-        CALL PLANEWAVE$STRUCTUREFACTOR(TAU0(1,IAT),NGL,EIGR)
+        CALL PLANEWAVE_STRUCTUREFACTOR(TAU0(1,IAT),GBAS_SF,KVEC_SF &
+     &       ,NR1_SF,NR2_SF,NR3_SF,NGL,IGVEC_SF,EIGR)
+        FORCE1(:)=0.D0
+        STRESS1(:,:)=0.D0
         DO IG=1,NGL
           CSVAR=CONJG(VTEMP(IG))*PSCORG(IG,ISP)*EIGR(IG)
 !         == FORCES ====================================================
@@ -1168,17 +1183,21 @@
 !         ==  NOW TAKE CARE OF BLOCKING ================================ 
           IF(MOD(IG,NBLOCK).EQ.0) THEN
             FORCE(:,IAT)=FORCE(:,IAT)+FORCE1
-            STRESS=STRESS+STRESS1
+            STRESS_L=STRESS_L+STRESS1
             FORCE1=0.D0
             STRESS1=0.D0
           END IF
         ENDDO
         FORCE(:,IAT)=FORCE(:,IAT)+FORCE1(:)
-        STRESS=STRESS+STRESS1
-        FORCE1=0.D0
-        STRESS1=0.D0
+        STRESS_L=STRESS_L+STRESS1
       ENDDO
+!$omp end do
+!$omp critical(vespaw_fpscore)
+      STRESS(:,:)=STRESS(:,:)+STRESS_L(:,:)
+!$omp end critical(vespaw_fpscore)
       DEALLOCATE(EIGR)
+!$omp end parallel
+      DEALLOCATE(IGVEC_SF)
       FAC=Y0*2.D0*CELLVOL
       FORCE=FORCE*FAC
       STRESS=STRESS*FAC
@@ -1305,20 +1324,38 @@
       REAL(8)   ,INTENT(IN)   :: PSCORG(NGL,NSP)! PS-CORE
       COMPLEX(8),INTENT(INOUT):: RHO(NGL)       ! IN PS-DENSITY; OUT: +PS-CORE
       COMPLEX(8),ALLOCATABLE  :: EIGR(:)        !(NGL) STRUCTURE FACTOR
+      COMPLEX(8),ALLOCATABLE  :: RHO_L(:)
+      REAL(8)                 :: GBAS_SF(3,3),KVEC_SF(3)
+      INTEGER(4)              :: NR1_SF,NR2_SF,NR3_SF
+      INTEGER(4),ALLOCATABLE  :: IGVEC_SF(:,:)
       REAL(8)                 :: PI,Y0
       INTEGER(4)              :: IAT,ISP,IG
 !     ******************************************************************
+      IF(NAT.LE.0.OR.NGL.LE.0) RETURN
       PI=4.D0*ATAN(1.D0)
       Y0=1.D0/SQRT(4.D0*PI)
-      ALLOCATE(EIGR(NGL))
+      ALLOCATE(IGVEC_SF(3,NGL))
+      CALL PLANEWAVE$SF_GETMETA(NGL,GBAS_SF,KVEC_SF,NR1_SF,NR2_SF,NR3_SF,IGVEC_SF)
+!$omp parallel default(shared) &
+!$omp private(IAT,ISP,EIGR,RHO_L,IG) if(NAT.GT.1.AND.NGL*NAT.GE.32768)
+      ALLOCATE(EIGR(NGL),RHO_L(NGL))
+      RHO_L(:)=(0.D0,0.D0)
+!$omp do schedule(static)
       DO IAT=1,NAT
         ISP=ISPECIES(IAT)
-        CALL PLANEWAVE$STRUCTUREFACTOR(RAT(1,IAT),NGL,EIGR)
+        CALL PLANEWAVE_STRUCTUREFACTOR(RAT(1,IAT),GBAS_SF,KVEC_SF &
+     &       ,NR1_SF,NR2_SF,NR3_SF,NGL,IGVEC_SF,EIGR)
         DO IG=1,NGL
-          RHO(IG)=RHO(IG)+PSCORG(IG,ISP)*Y0*EIGR(IG)
+          RHO_L(IG)=RHO_L(IG)+PSCORG(IG,ISP)*Y0*EIGR(IG)
         ENDDO
       ENDDO
-      DEALLOCATE(EIGR)
+!$omp end do
+!$omp critical(vespaw_addcore)
+      RHO(:)=RHO(:)+RHO_L(:)
+!$omp end critical(vespaw_addcore)
+      DEALLOCATE(EIGR,RHO_L)
+!$omp end parallel
+      DEALLOCATE(IGVEC_SF)
       RETURN 
       END
 !
@@ -1343,6 +1380,7 @@
 !     **                                                              **
 !     ******************************************************************
       USE POTENTIAL_MODULE, ONLY : TDIPOLE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_HARTREE
       IMPLICIT NONE
       COMPLEX(8),PARAMETER    :: CI=(0.D0,1.D0)
       INTEGER(4),INTENT(IN)   :: LMRXX
@@ -1390,6 +1428,7 @@
       INTEGER(4),ALLOCATABLE  :: IGVEC_SF(:,:)
       COMPLEX(8),ALLOCATABLE  :: RHO2_L(:),POT_L(:)
       REAL(8)                 :: VB_L,STRESS_L(3,3)
+      LOGICAL(4)              :: TGPU_DONE
 !      REAL(8)                 :: STRESSA(3,3),STRESSB(3,3),STRESSC(3,3)
 !     ******************************************************************
       PI=4.D0*ATAN(1.D0)
@@ -1398,6 +1437,17 @@
       CALL PLANEWAVE$GETI4('NGAMMA',NGAMMA)
       ALLOCATE(IGVEC_SF(3,NGL))
       CALL PLANEWAVE$SF_GETMETA(NGL,GBAS_SF,KVEC_SF,NR1_SF,NR2_SF,NR3_SF,IGVEC_SF)
+!
+      IF(.NOT.TDIPOLE.AND..NOT.TSTRESS) THEN
+        STRESS(:,:)=0.D0
+        CALL VESPAW$GPU_HARTREE(LMRXX,LRXX,NGL,NSP,NAT,NGAMMA,GWEIGHT &
+     &       ,ISPECIES,LMRX,GBAS_SF,KVEC_SF,IGVEC_SF,TAU0,G2,GVEC,YLMOFG &
+     &       ,G0,V0,VBARG,RHO,QLM,POT,VQLM,FORCE,EHARTREE,RHOB,TGPU_DONE)
+        IF(TGPU_DONE) THEN
+          DEALLOCATE(IGVEC_SF)
+          RETURN
+        END IF
+      END IF
 !
       ALLOCATE(RHO2(NGL))
       ALLOCATE(VG(NGL))
@@ -1694,12 +1744,94 @@
 !     ==  BLOCKED LOOP OVER R-POINTS                                  ==
 !     ==================================================================
       SSXC=0.D0    ! FINAL SUM OF EXCHANGE ENERGIES
-      SXC=0.D0     ! HOLDS INTERMEDIATE SUM
       STRESS=0.D0
-      STRESS1=0.D0
       DIAGSTRESS=0.D0
-      DIAGSTRESS1=0.D0
-      DO IR=1,NNR
+!     == EVALUATE IR=1 SERIALLY FIRST FOR SAFE LAZY DFT INIT ===========
+      IF(NNR.GE.1) THEN
+        IR=1
+        RHOT=RHO(IR,1)
+        IF(TSPIN) THEN
+          RHOS=RHO(IR,NSPIN)
+        ELSE
+          RHOS=0.D0
+        END IF
+        IF(TGRA) THEN
+          GRHOTX=GRHO(IR,1,1)
+          GRHOTY=GRHO(IR,2,1)
+          GRHOTZ=GRHO(IR,3,1)
+          GRHOT2=GRHOTX**2+GRHOTY**2+GRHOTZ**2
+          IF(TSPIN) THEN
+            GRHOSX=GRHO(IR,1,NSPIN)
+            GRHOSY=GRHO(IR,2,NSPIN)
+            GRHOSZ=GRHO(IR,3,NSPIN)
+            GRHOST=GRHOSX*GRHOTX+GRHOSY*GRHOTY+GRHOSZ*GRHOTZ
+            GRHOS2=GRHOSX**2+GRHOSY**2+GRHOSZ**2
+          ELSE
+            GRHOS2=0.D0
+            GRHOST=0.D0
+          END IF
+        ELSE
+          GRHOT2=0.D0
+          GRHOS2=0.D0
+          GRHOST=0.D0
+        END IF
+        CALL DFT(RHOT,RHOS,GRHOT2,GRHOS2,GRHOST,EXC1,VT,VS,GVT2,GVS2,GVST)
+        SSXC=SSXC+EXC1
+        RHO(IR,1)=VT
+        IF(TSPIN) RHO(IR,NSPIN)=VS
+        IF(TGRA) THEN
+          SVAR=2.D0*GVT2
+          GRHO(IR,1,1)=GRHOTX*SVAR
+          GRHO(IR,2,1)=GRHOTY*SVAR
+          GRHO(IR,3,1)=GRHOTZ*SVAR
+          IF(TSPIN) THEN
+            SVAR=2.D0*GVS2
+            GRHO(IR,1,NSPIN)=GRHOSX*SVAR+GRHOTX*GVST
+            GRHO(IR,2,NSPIN)=GRHOSY*SVAR+GRHOTY*GVST
+            GRHO(IR,3,NSPIN)=GRHOSZ*SVAR+GRHOTZ*GVST
+            GRHO(IR,1,1)=GRHO(IR,1,1)+GRHOSX*GVST
+            GRHO(IR,2,1)=GRHO(IR,2,1)+GRHOSY*GVST
+            GRHO(IR,3,1)=GRHO(IR,3,1)+GRHOSZ*GVST
+          END IF
+        END IF
+        IF(TSTRESS) THEN
+          DIAGSTRESS=DIAGSTRESS+EXC1-RHOT*VT
+          IF(TSPIN) DIAGSTRESS=DIAGSTRESS-RHOS*VS
+          IF(TGRA) THEN
+            SVAR=2.D0*GVT2
+            DIAGSTRESS=DIAGSTRESS-GRHOT2*SVAR
+            STRESS(1,1)=STRESS(1,1)-GRHOTX*GRHOTX*SVAR
+            STRESS(1,2)=STRESS(1,2)-GRHOTX*GRHOTY*SVAR
+            STRESS(1,3)=STRESS(1,3)-GRHOTX*GRHOTZ*SVAR
+            STRESS(2,2)=STRESS(2,2)-GRHOTY*GRHOTY*SVAR
+            STRESS(2,3)=STRESS(2,3)-GRHOTY*GRHOTZ*SVAR
+            STRESS(3,3)=STRESS(3,3)-GRHOTZ*GRHOTZ*SVAR
+            IF(TSPIN) THEN
+              SVAR1=2.D0*GVS2
+              SVAR2=GVST
+              DIAGSTRESS=DIAGSTRESS-GRHOS2*SVAR1-2.D0*GRHOST*SVAR2
+              STRESS(1,1)=STRESS(1,1)-GRHOSX*GRHOSX*SVAR1 &
+     &                            -2.D0*GRHOSX*GRHOTX*SVAR2
+              STRESS(2,2)=STRESS(2,2)-GRHOSY*GRHOSY*SVAR1 &
+     &                            -2.D0*GRHOSY*GRHOTY*SVAR2
+              STRESS(3,3)=STRESS(3,3)-GRHOSZ*GRHOSZ*SVAR1 &
+     &                            -2.D0*GRHOSZ*GRHOTZ*SVAR2
+              STRESS(1,2)=STRESS(1,2)-GRHOSX*GRHOSY*SVAR1 &
+     &                 -(GRHOTX*GRHOSY+GRHOSX*GRHOTY)*SVAR2
+              STRESS(1,3)=STRESS(1,3)-GRHOSX*GRHOSZ*SVAR1 &
+     &                 -(GRHOTX*GRHOSZ+GRHOSX*GRHOTZ)*SVAR2
+              STRESS(2,3)=STRESS(2,3)-GRHOSY*GRHOSZ*SVAR1 &
+     &                 -(GRHOTY*GRHOSZ+GRHOSY*GRHOTZ)*SVAR2
+            END IF
+          END IF
+        END IF
+      END IF
+!$omp parallel do schedule(static) default(shared) &
+!$omp private(IR,RHOT,RHOS,GRHOTX,GRHOTY,GRHOTZ,GRHOSX,GRHOSY,GRHOSZ) &
+!$omp private(GRHOT2,GRHOS2,GRHOST,EXC1,VT,VS,GVT2,GVS2,GVST) &
+!$omp private(SVAR,SVAR1,SVAR2) &
+!$omp reduction(+:SSXC,DIAGSTRESS,STRESS) if(NNR.GE.2048)
+      DO IR=2,NNR
 !
 !       ================================================================
 !       == EVALUATE DENSITIES AND GRADIENTS                           ==
@@ -1739,7 +1871,7 @@
 !       ================================================================
 !       == ADD TO TOTAL ENERGY AND POTENTIAL                          ==
 !       ================================================================
-        SXC=SXC+EXC1
+        SSXC=SSXC+EXC1
         RHO(IR,1)=VT
         IF(TSPIN) THEN
           RHO(IR,NSPIN)=VS
@@ -1764,55 +1896,40 @@
 !       == NOW ADD TO STRESSES                                        ==
 !       ================================================================
         IF(TSTRESS) THEN
-          DIAGSTRESS1=DIAGSTRESS1+EXC1-RHOT*VT
+          DIAGSTRESS=DIAGSTRESS+EXC1-RHOT*VT
           IF(TSPIN) THEN
-            DIAGSTRESS1=DIAGSTRESS1-RHOS*VS
+            DIAGSTRESS=DIAGSTRESS-RHOS*VS
           END IF
           IF(TGRA) THEN
             SVAR=2.D0*GVT2
-            DIAGSTRESS1=DIAGSTRESS1-GRHOT2*SVAR
-            STRESS1(1,1)=STRESS1(1,1)-GRHOTX*GRHOTX*SVAR
-            STRESS1(1,2)=STRESS1(1,2)-GRHOTX*GRHOTY*SVAR
-            STRESS1(1,3)=STRESS1(1,3)-GRHOTX*GRHOTZ*SVAR
-            STRESS1(2,2)=STRESS1(2,2)-GRHOTY*GRHOTY*SVAR
-            STRESS1(2,3)=STRESS1(2,3)-GRHOTY*GRHOTZ*SVAR
-            STRESS1(3,3)=STRESS1(3,3)-GRHOTZ*GRHOTZ*SVAR
+            DIAGSTRESS=DIAGSTRESS-GRHOT2*SVAR
+            STRESS(1,1)=STRESS(1,1)-GRHOTX*GRHOTX*SVAR
+            STRESS(1,2)=STRESS(1,2)-GRHOTX*GRHOTY*SVAR
+            STRESS(1,3)=STRESS(1,3)-GRHOTX*GRHOTZ*SVAR
+            STRESS(2,2)=STRESS(2,2)-GRHOTY*GRHOTY*SVAR
+            STRESS(2,3)=STRESS(2,3)-GRHOTY*GRHOTZ*SVAR
+            STRESS(3,3)=STRESS(3,3)-GRHOTZ*GRHOTZ*SVAR
             IF(TSPIN) THEN
               SVAR1=2.D0*GVS2
               SVAR2=GVST
               DIAGSTRESS=DIAGSTRESS-GRHOS2*SVAR1-2.D0*GRHOST*SVAR2
-              STRESS1(1,1)=STRESS1(1,1)-GRHOSX*GRHOSX*SVAR1 &
+              STRESS(1,1)=STRESS(1,1)-GRHOSX*GRHOSX*SVAR1 &
      &                            -2.D0*GRHOSX*GRHOTX*SVAR2
-              STRESS1(2,2)=STRESS1(2,2)-GRHOSY*GRHOSY*SVAR1 &
+              STRESS(2,2)=STRESS(2,2)-GRHOSY*GRHOSY*SVAR1 &
      &                            -2.D0*GRHOSY*GRHOTY*SVAR2
-              STRESS1(3,3)=STRESS1(3,3)-GRHOSZ*GRHOSZ*SVAR1 &
+              STRESS(3,3)=STRESS(3,3)-GRHOSZ*GRHOSZ*SVAR1 &
      &                            -2.D0*GRHOSZ*GRHOTZ*SVAR2
-              STRESS1(1,2)=STRESS1(1,2)-GRHOSX*GRHOSY*SVAR1 &
+              STRESS(1,2)=STRESS(1,2)-GRHOSX*GRHOSY*SVAR1 &
      &                 -(GRHOTX*GRHOSY+GRHOSX*GRHOTY)*SVAR2
-              STRESS1(1,3)=STRESS1(1,3)-GRHOSX*GRHOSZ*SVAR1 &
+              STRESS(1,3)=STRESS(1,3)-GRHOSX*GRHOSZ*SVAR1 &
      &                 -(GRHOTX*GRHOSZ+GRHOSX*GRHOTZ)*SVAR2
-              STRESS1(2,3)=STRESS1(2,3)-GRHOSY*GRHOSZ*SVAR1 &
+              STRESS(2,3)=STRESS(2,3)-GRHOSY*GRHOSZ*SVAR1 &
      &                 -(GRHOTY*GRHOSZ+GRHOSY*GRHOTZ)*SVAR2
             END IF
           END IF
         END IF
-!
-!       ================================================================
-!       == TAKE CARE OF BLOCKING                                      ==
-!       ================================================================
-        IF(MOD(IR,NBLOCK).EQ.0) THEN
-          SSXC=SSXC+SXC               ! SWAP INTERMEDIATE SUM 
-          DIAGSTRESS=DIAGSTRESS+DIAGSTRESS1
-          STRESS=STRESS+STRESS1
-          SXC=0.D0                    ! INTO FINAL SUM
-          STRESS1=0.D0
-          DIAGSTRESS1=0.D0
-        END IF
       ENDDO
-!     == CLEAN OUT INTERMEDIATE SUM ====================================
-      SSXC=SSXC+SXC  ! 
-      DIAGSTRESS=DIAGSTRESS+DIAGSTRESS1
-      STRESS=STRESS+STRESS1
+!$omp end parallel do
 !     == SET TO ZERO FOR AESTETICAL REASONS ============================
       SXC=0.D0                                      
       STRESS1=0.D0

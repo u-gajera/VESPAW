@@ -304,6 +304,64 @@ static size_t             g_fock_acc_cap = 0;
 static int                g_fock_nrl = 0;
 static int                g_fock_ndim = 0;
 static int                g_fock_nb1 = 0;
+
+struct HartreeWorkspace {
+  /* Static G-space cache (density G-set) */
+  int g_valid;
+  int ngl;
+  int nsp;
+  int lmrxx;
+  int lrxx;
+  double gbas_sf[9];
+  double kvec_sf[3];
+  int *h_lmrx;
+  size_t h_lmrx_cap;
+  double s_g2_0, s_g2_mid, s_g2_end;
+  double s_g0_0, s_v0_0, s_vbarg_0, s_ylm_0;
+  int s_ig0[3], s_ig_end[3];
+
+  int *d_igvec;        size_t d_igvec_cap;
+  double *d_g2;        size_t d_g2_cap;
+  double *d_gvec;      size_t d_gvec_cap;
+  double *d_ylmofg;    size_t d_ylmofg_cap;
+  double *d_g0;        size_t d_g0_cap;
+  double *d_v0;        size_t d_v0_cap;
+  double *d_vbarg;     size_t d_vbarg_cap;
+  double *d_cval;      size_t d_cval_cap;
+  int *d_is_imag;      size_t d_is_imag_cap;
+
+  /* Structure-factor cache / tile buffer */
+  int e_valid;
+  int e_cached_mode;
+  int e_nat;
+  int e_ngl;
+  int e_nsp;
+  double *h_tau0;      size_t h_tau0_cap;
+  int *h_ispecies;     size_t h_ispecies_cap;
+  int *h_atom_order;   size_t h_atom_order_cap;
+  int *h_sp_offset;    size_t h_sp_offset_cap;
+  int *h_sp_count;     size_t h_sp_count_cap;
+  size_t *h_qaug_off;  size_t h_qaug_off_cap;
+
+  cuDoubleComplex *d_E; size_t d_E_cap;
+  double *d_sf_params;  size_t d_sf_params_cap;
+  int *d_atom_order;    size_t d_atom_order_cap;
+
+  /* Per-call work buffers */
+  cuDoubleComplex *d_rho;  size_t d_rho_cap;
+  cuDoubleComplex *d_rho2; size_t d_rho2_cap;
+  cuDoubleComplex *d_pot;  size_t d_pot_cap;
+  cuDoubleComplex *d_vg;   size_t d_vg_cap;
+  double *d_q_aug;         size_t d_q_aug_cap;
+  double *d_qlm_raw;       size_t d_qlm_raw_cap;
+  double *d_S;             size_t d_S_cap;
+  double *d_R_tmp;         size_t d_R_tmp_cap;
+  double *d_vqlm;          size_t d_vqlm_cap;
+  double *d_force;         size_t d_force_cap;
+  double *d_scalars;       size_t d_scalars_cap;
+};
+static HartreeWorkspace   g_hartree = {};
+
 static cudaEvent_t        g_dav_h2d_ev = nullptr;
 static int                g_dav_h2d_pending = 0;
 
@@ -442,6 +500,84 @@ static void free_fock_workspace(void) {
   g_fock_nrl = 0;
   g_fock_ndim = 0;
   g_fock_nb1 = 0;
+}
+
+static void hartree_ensure_dev(void **ptr, size_t *cap, size_t need_bytes) {
+  if (need_bytes <= *cap) return;
+  if (*ptr) {
+    VESPAW_CUDA_CHECK(cudaFree(*ptr));
+    *ptr = nullptr;
+    *cap = 0;
+  }
+  VESPAW_CUDA_CHECK(cudaMalloc(ptr, need_bytes));
+  *cap = need_bytes;
+}
+
+static void hartree_ensure_host(void **ptr, size_t *cap, size_t need_bytes) {
+  if (need_bytes <= *cap) return;
+  void *np = realloc(*ptr, need_bytes);
+  if (!np) {
+    fprintf(stderr, "VESPAW host realloc failed (%zu bytes)\n", need_bytes);
+    fflush(stderr);
+    exit(1);
+  }
+  *ptr = np;
+  *cap = need_bytes;
+}
+
+static void clear_hartree_cache(void) {
+  g_hartree.g_valid = 0;
+  g_hartree.e_valid = 0;
+}
+
+static void free_hartree_workspace(void) {
+  auto dfree = [](auto **p, size_t *c) {
+    if (*p) {
+      VESPAW_CUDA_CHECK(cudaFree(*p));
+      *p = nullptr;
+    }
+    *c = 0;
+  };
+  auto hfree = [](auto **p, size_t *c) {
+    if (*p) {
+      free(*p);
+      *p = nullptr;
+    }
+    *c = 0;
+  };
+  dfree(&g_hartree.d_igvec, &g_hartree.d_igvec_cap);
+  dfree(&g_hartree.d_g2, &g_hartree.d_g2_cap);
+  dfree(&g_hartree.d_gvec, &g_hartree.d_gvec_cap);
+  dfree(&g_hartree.d_ylmofg, &g_hartree.d_ylmofg_cap);
+  dfree(&g_hartree.d_g0, &g_hartree.d_g0_cap);
+  dfree(&g_hartree.d_v0, &g_hartree.d_v0_cap);
+  dfree(&g_hartree.d_vbarg, &g_hartree.d_vbarg_cap);
+  dfree(&g_hartree.d_cval, &g_hartree.d_cval_cap);
+  dfree(&g_hartree.d_is_imag, &g_hartree.d_is_imag_cap);
+  dfree(&g_hartree.d_E, &g_hartree.d_E_cap);
+  dfree(&g_hartree.d_sf_params, &g_hartree.d_sf_params_cap);
+  dfree(&g_hartree.d_atom_order, &g_hartree.d_atom_order_cap);
+  dfree(&g_hartree.d_rho, &g_hartree.d_rho_cap);
+  dfree(&g_hartree.d_rho2, &g_hartree.d_rho2_cap);
+  dfree(&g_hartree.d_pot, &g_hartree.d_pot_cap);
+  dfree(&g_hartree.d_vg, &g_hartree.d_vg_cap);
+  dfree(&g_hartree.d_q_aug, &g_hartree.d_q_aug_cap);
+  dfree(&g_hartree.d_qlm_raw, &g_hartree.d_qlm_raw_cap);
+  dfree(&g_hartree.d_S, &g_hartree.d_S_cap);
+  dfree(&g_hartree.d_R_tmp, &g_hartree.d_R_tmp_cap);
+  dfree(&g_hartree.d_vqlm, &g_hartree.d_vqlm_cap);
+  dfree(&g_hartree.d_force, &g_hartree.d_force_cap);
+  dfree(&g_hartree.d_scalars, &g_hartree.d_scalars_cap);
+
+  hfree(&g_hartree.h_lmrx, &g_hartree.h_lmrx_cap);
+  hfree(&g_hartree.h_tau0, &g_hartree.h_tau0_cap);
+  hfree(&g_hartree.h_ispecies, &g_hartree.h_ispecies_cap);
+  hfree(&g_hartree.h_atom_order, &g_hartree.h_atom_order_cap);
+  hfree(&g_hartree.h_sp_offset, &g_hartree.h_sp_offset_cap);
+  hfree(&g_hartree.h_sp_count, &g_hartree.h_sp_count_cap);
+  hfree(&g_hartree.h_qaug_off, &g_hartree.h_qaug_off_cap);
+
+  g_hartree = {};
 }
 
 static void free_dav_workspace(void) {
@@ -2765,6 +2901,7 @@ void vespaw_gpu_shutdown(void) {
     }
     free_dav_workspace();
     free_fock_workspace();
+    free_hartree_workspace();
     free_psi_cache();
     if (g_dav_h2d_ev) {
       VESPAW_CUDA_CHECK(cudaEventDestroy(g_dav_h2d_ev));
@@ -3446,6 +3583,7 @@ void vespaw_gpu_invalidate_gset(void) {
   clear_all_procache();
   clear_pot_cache(g_pot_cache);
   clear_pot_cache(g_vtau_cache);
+  clear_hartree_cache();
   invalidate_psi_cache();
 }
 
@@ -6225,6 +6363,765 @@ void vespaw_gpu_fock_end(void *h_acc) {
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(h_acc, g_fock_acc, bytes,
                                     cudaMemcpyDeviceToHost, g_stream));
   VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
+}
+
+/* ========================================================================= */
+/* GPU-accelerated reciprocal-space Hartree solver (POTENTIAL_HARTREE)       */
+/* ========================================================================= */
+
+__global__ void kernel_hartree_build_e(int ngl, int nat_chunk,
+                                       const int *d_igvec,
+                                       const double *d_sf_params,
+                                       cuDoubleComplex *d_E) {
+  int ig = blockIdx.x * blockDim.x + threadIdx.x;
+  int k = blockIdx.y;
+  if (ig >= ngl || k >= nat_chunk) return;
+  double gr1 = d_sf_params[4 * k + 0];
+  double gr2 = d_sf_params[4 * k + 1];
+  double gr3 = d_sf_params[4 * k + 2];
+  double rk  = d_sf_params[4 * k + 3];
+  int i0 = d_igvec[3 * ig + 0];
+  int i1 = d_igvec[3 * ig + 1];
+  int i2 = d_igvec[3 * ig + 2];
+  double phi = -(gr1 * (double)i0 + gr2 * (double)i1 + gr3 * (double)i2 + rk);
+  double s, c;
+  sincos(phi, &s, &c);
+  d_E[(size_t)k * (size_t)ngl + (size_t)ig] = make_cuDoubleComplex(c, s);
+}
+
+__global__ void kernel_hartree_loop1_accum(
+    int ngl, int lmrx, int lmrxx, int isp,
+    const int *d_is_imag, const double *d_ylmofg,
+    const double *d_g0, const double *d_v0, const double *d_vbarg,
+    const cuDoubleComplex *d_S,
+    cuDoubleComplex *d_rho2, cuDoubleComplex *d_pot) {
+  int ig = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ig >= ngl) return;
+  const double *ylm_col = d_ylmofg + (size_t)ig * (size_t)lmrxx;
+  double sum_re = 0.0;
+  double sum_im = 0.0;
+  for (int lm = 0; lm < lmrx; ++lm) {
+    double y = ylm_col[lm];
+    cuDoubleComplex s = d_S[(size_t)lm * (size_t)ngl + (size_t)ig];
+    if (d_is_imag[lm] == 0) {
+      sum_re += y * s.x;
+      sum_im += y * s.y;
+    } else {
+      sum_re -= y * s.y;
+      sum_im += y * s.x;
+    }
+  }
+  cuDoubleComplex s0 = d_S[(size_t)lmrx * (size_t)ngl + (size_t)ig];
+  size_t sp_idx = (size_t)isp * (size_t)ngl + (size_t)ig;
+  double g0 = d_g0[sp_idx];
+  double v0 = d_v0[sp_idx];
+  double vbarg = d_vbarg[sp_idx];
+  cuDoubleComplex r2 = d_rho2[ig];
+  cuDoubleComplex pt = d_pot[ig];
+  r2.x += sum_re * g0;
+  r2.y += sum_im * g0;
+  pt.x += sum_re * v0 + vbarg * s0.x;
+  pt.y += sum_im * v0 + vbarg * s0.y;
+  d_rho2[ig] = r2;
+  d_pot[ig] = pt;
+}
+
+__global__ void kernel_hartree_energy_vg(
+    int ngl, int ngamma0, double vb, double fpi,
+    const double *d_g2, const cuDoubleComplex *d_rho,
+    cuDoubleComplex *d_rho2, cuDoubleComplex *d_pot,
+    cuDoubleComplex *d_vg, double *d_scalars) {
+  int ig = blockIdx.x * blockDim.x + threadIdx.x;
+  double val = 0.0;
+  if (ig < ngl) {
+    cuDoubleComplex rho_g = d_rho[ig];
+    cuDoubleComplex rho2_g = d_rho2[ig];
+    cuDoubleComplex pot_g = d_pot[ig];
+    cuDoubleComplex vg_g;
+    if (ig == ngamma0) {
+      double rhob = -rho2_g.x;
+      d_scalars[1] = rhob;
+      vg_g = make_cuDoubleComplex(-vb, 0.0);
+      val = 0.5 * (rho_g.x * pot_g.x + rho_g.y * pot_g.y + rhob * vb);
+      d_pot[ig] = make_cuDoubleComplex(pot_g.x + vg_g.x, pot_g.y + vg_g.y);
+      d_vg[ig] = vg_g;
+      d_rho2[ig] = make_cuDoubleComplex(rho_g.x + rhob, rho_g.y);
+    } else {
+      double fac = fpi / d_g2[ig];
+      vg_g = make_cuDoubleComplex(rho2_g.x * fac, rho2_g.y * fac);
+      val = 0.5 * (rho2_g.x * vg_g.x + rho2_g.y * vg_g.y) +
+            (rho_g.x * pot_g.x + rho_g.y * pot_g.y);
+      d_pot[ig] = make_cuDoubleComplex(pot_g.x + vg_g.x, pot_g.y + vg_g.y);
+      d_vg[ig] = vg_g;
+      d_rho2[ig] = rho_g;
+    }
+  }
+  double bsum = block_reduce_sum_r8(val);
+  if (threadIdx.x == 0 && bsum != 0.0) {
+    atomicAdd(&d_scalars[0], bsum);
+  }
+}
+
+__global__ void kernel_hartree_build_w_vqlm(
+    int ngl, int lmrx, int lmrxx, int isp, int ngamma0,
+    const double *d_cval, const int *d_is_imag, const double *d_ylmofg,
+    const double *d_g0, const double *d_v0,
+    const cuDoubleComplex *d_vg, const cuDoubleComplex *d_rho2,
+    cuDoubleComplex *d_W) {
+  int ig = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ig >= ngl) return;
+  size_t sp_idx = (size_t)isp * (size_t)ngl + (size_t)ig;
+  double g0 = d_g0[sp_idx];
+  double v0 = d_v0[sp_idx];
+  cuDoubleComplex vg = d_vg[ig];
+  cuDoubleComplex r2 = d_rho2[ig];
+  double a_r = g0 * vg.x + v0 * r2.x;
+  double a_i = -(g0 * vg.y + v0 * r2.y);
+  const double *ylm_col = d_ylmofg + (size_t)ig * (size_t)lmrxx;
+  for (int lm = 0; lm < lmrx; ++lm) {
+    double cy = d_cval[lm] * ylm_col[lm];
+    if (lm == 0 && ig == ngamma0) cy *= 0.5;
+    double wr, wi;
+    if (d_is_imag[lm] == 0) {
+      wr = cy * a_r;
+      wi = -cy * a_i;
+    } else {
+      wr = -cy * a_i;
+      wi = -cy * a_r;
+    }
+    d_W[(size_t)lm * (size_t)ngl + (size_t)ig] = make_cuDoubleComplex(wr, wi);
+  }
+}
+
+__global__ void kernel_hartree_scatter_vqlm(
+    int lmrx, int lmrxx, int n_chunk,
+    const int *d_atom_order_chunk, const double *d_R_tmp,
+    double *d_vqlm) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_chunk) return;
+  int iat = d_atom_order_chunk[k];
+  const double *src = d_R_tmp + (size_t)k * (size_t)lmrx;
+  double *dst = d_vqlm + (size_t)iat * (size_t)lmrxx;
+  for (int lm = 0; lm < lmrx; ++lm) {
+    dst[lm] = src[lm];
+  }
+}
+
+__global__ void kernel_hartree_build_w_force(
+    int ngl, int lmrx, int lmrxx, int isp, int alpha, double y0,
+    const double *d_cval, const int *d_is_imag, const double *d_ylmofg,
+    const double *d_gvec, const double *d_g0, const double *d_v0,
+    const double *d_vbarg, const cuDoubleComplex *d_vg,
+    const cuDoubleComplex *d_rho2, const cuDoubleComplex *d_rho,
+    cuDoubleComplex *d_W) {
+  int ig = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ig >= ngl) return;
+  double ga = d_gvec[3 * (size_t)ig + alpha];
+  size_t sp_idx = (size_t)isp * (size_t)ngl + (size_t)ig;
+  double g0 = d_g0[sp_idx];
+  double v0 = d_v0[sp_idx];
+  double vbarg = d_vbarg[sp_idx];
+  cuDoubleComplex vg = d_vg[ig];
+  cuDoubleComplex r2 = d_rho2[ig];
+  cuDoubleComplex rho = d_rho[ig];
+  double a_r = g0 * vg.x + v0 * r2.x;
+  double a_i = -(g0 * vg.y + v0 * r2.y);
+  const double *ylm_col = d_ylmofg + (size_t)ig * (size_t)lmrxx;
+  for (int lm = 0; lm < lmrx; ++lm) {
+    double gcy = ga * d_cval[lm] * ylm_col[lm];
+    double wr, wi;
+    if (d_is_imag[lm] == 0) {
+      wr = -gcy * a_i;
+      wi = -gcy * a_r;
+    } else {
+      wr = -gcy * a_r;
+      wi =  gcy * a_i;
+    }
+    d_W[(size_t)lm * (size_t)ngl + (size_t)ig] = make_cuDoubleComplex(wr, wi);
+  }
+  double by = vbarg * y0;
+  double b_r = by * rho.x;
+  double b_i = -by * rho.y;
+  d_W[(size_t)lmrx * (size_t)ngl + (size_t)ig] =
+      make_cuDoubleComplex(-ga * b_i, -ga * b_r);
+}
+
+__global__ void kernel_hartree_accum_force(
+    int lmrx, int lmrxx, int n_chunk, int alpha,
+    const int *d_atom_order_chunk, const double *d_qlm_raw,
+    const double *d_R_tmp, double *d_force) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n_chunk) return;
+  int iat = d_atom_order_chunk[k];
+  int ld = lmrx + 1;
+  const double *src = d_R_tmp + (size_t)k * (size_t)ld;
+  const double *qlm = d_qlm_raw + (size_t)iat * (size_t)lmrxx;
+  double f = src[lmrx];
+  for (int lm = 0; lm < lmrx; ++lm) {
+    f += qlm[lm] * src[lm];
+  }
+  d_force[3 * (size_t)iat + alpha] = f;
+}
+
+void vespaw_gpu_hartree(int lmrxx, int lrxx, int ngl, int nsp, int nat,
+                        int ngamma, double gweight,
+                        const int *h_ispecies, const int *h_lmrx,
+                        const double *h_gbas_sf, const double *h_kvec_sf,
+                        const int *h_igvec_sf, const double *h_tau0,
+                        const double *h_g2, const double *h_gvec,
+                        const double *h_ylmofg, const double *h_g0,
+                        const double *h_v0, const double *h_vbarg,
+                        const void *h_rho, const double *h_qlm,
+                        void *h_pot, double *h_vqlm, double *h_force,
+                        double *ehartree_out, double *rhob_out,
+                        int *done_out) {
+  if (done_out) *done_out = 0;
+  if (!g_gpu_enabled || ngl <= 0 || nat <= 0 || nsp <= 0 || lmrxx <= 0 || lrxx < 0) {
+    return;
+  }
+  if (!h_ispecies || !h_lmrx || !h_gbas_sf || !h_kvec_sf || !h_igvec_sf ||
+      !h_tau0 || !h_g2 || !h_gvec || !h_ylmofg || !h_g0 || !h_v0 || !h_vbarg ||
+      !h_rho || !h_qlm || !h_pot || !h_vqlm || !h_force ||
+      !ehartree_out || !rhob_out) {
+    return;
+  }
+
+  size_t work = (size_t)ngl * (size_t)nat * (size_t)lmrxx;
+  size_t min_work = g_gpu_force ? 1ULL : (g_is_integrated ? 2000000ULL : 250000ULL);
+  if (work < min_work) return;
+
+  /* Validate indices and find max lmrx */
+  int max_lmrx = 0;
+  for (int isp = 0; isp < nsp; ++isp) {
+    if (h_lmrx[isp] < 0 || h_lmrx[isp] > lmrxx) return;
+    if (h_lmrx[isp] > max_lmrx) max_lmrx = h_lmrx[isp];
+  }
+  for (int iat = 0; iat < nat; ++iat) {
+    int sp = h_ispecies[iat];
+    if (sp < 1 || sp > nsp) return;
+  }
+
+  static int e_limit_init = 0;
+  static size_t e_cache_limit_bytes = (256ULL << 20);
+  if (!e_limit_init) {
+    size_t mb = parse_env_size("VESPAW_GPU_HARTREE_E_MB", 256);
+    e_cache_limit_bytes = mb << 20;
+    e_limit_init = 1;
+  }
+
+  const double pi = 4.0 * atan(1.0);
+  const double fpi = 4.0 * pi;
+  const double y0 = 1.0 / sqrt(fpi);
+  const int ngamma0 = ngamma - 1;
+  const double two_gw = 2.0 * gweight;
+
+  /* Ensure host metadata buffers */
+  hartree_ensure_host((void **)&g_hartree.h_sp_offset, &g_hartree.h_sp_offset_cap,
+                      (size_t)nsp * sizeof(int));
+  hartree_ensure_host((void **)&g_hartree.h_sp_count, &g_hartree.h_sp_count_cap,
+                      (size_t)nsp * sizeof(int));
+  hartree_ensure_host((void **)&g_hartree.h_qaug_off, &g_hartree.h_qaug_off_cap,
+                      (size_t)nsp * sizeof(size_t));
+
+  /* Check static G-space cache */
+  int mid_ig = ngl / 2;
+  int end_ig = ngl - 1;
+  int g_hit = g_hartree.g_valid &&
+              g_hartree.ngl == ngl &&
+              g_hartree.nsp == nsp &&
+              g_hartree.lmrxx == lmrxx &&
+              g_hartree.lrxx == lrxx &&
+              memcmp(g_hartree.gbas_sf, h_gbas_sf, 9 * sizeof(double)) == 0 &&
+              memcmp(g_hartree.kvec_sf, h_kvec_sf, 3 * sizeof(double)) == 0 &&
+              g_hartree.h_lmrx != nullptr &&
+              memcmp(g_hartree.h_lmrx, h_lmrx, (size_t)nsp * sizeof(int)) == 0 &&
+              g_hartree.s_g2_0 == h_g2[0] &&
+              g_hartree.s_g2_mid == h_g2[mid_ig] &&
+              g_hartree.s_g2_end == h_g2[end_ig] &&
+              g_hartree.s_g0_0 == h_g0[0] &&
+              g_hartree.s_v0_0 == h_v0[0] &&
+              g_hartree.s_vbarg_0 == h_vbarg[0] &&
+              g_hartree.s_ylm_0 == h_ylmofg[0] &&
+              g_hartree.s_ig0[0] == h_igvec_sf[0] &&
+              g_hartree.s_ig0[1] == h_igvec_sf[1] &&
+              g_hartree.s_ig0[2] == h_igvec_sf[2] &&
+              g_hartree.s_ig_end[0] == h_igvec_sf[3 * end_ig + 0] &&
+              g_hartree.s_ig_end[1] == h_igvec_sf[3 * end_ig + 1] &&
+              g_hartree.s_ig_end[2] == h_igvec_sf[3 * end_ig + 2];
+
+  if (!g_hit) {
+    hartree_ensure_dev((void **)&g_hartree.d_igvec, &g_hartree.d_igvec_cap,
+                       3 * (size_t)ngl * sizeof(int));
+    hartree_ensure_dev((void **)&g_hartree.d_g2, &g_hartree.d_g2_cap,
+                       (size_t)ngl * sizeof(double));
+    hartree_ensure_dev((void **)&g_hartree.d_gvec, &g_hartree.d_gvec_cap,
+                       3 * (size_t)ngl * sizeof(double));
+    hartree_ensure_dev((void **)&g_hartree.d_ylmofg, &g_hartree.d_ylmofg_cap,
+                       (size_t)lmrxx * (size_t)ngl * sizeof(double));
+    hartree_ensure_dev((void **)&g_hartree.d_g0, &g_hartree.d_g0_cap,
+                       (size_t)ngl * (size_t)nsp * sizeof(double));
+    hartree_ensure_dev((void **)&g_hartree.d_v0, &g_hartree.d_v0_cap,
+                       (size_t)ngl * (size_t)nsp * sizeof(double));
+    hartree_ensure_dev((void **)&g_hartree.d_vbarg, &g_hartree.d_vbarg_cap,
+                       (size_t)ngl * (size_t)nsp * sizeof(double));
+    hartree_ensure_dev((void **)&g_hartree.d_cval, &g_hartree.d_cval_cap,
+                       (size_t)lmrxx * sizeof(double));
+    hartree_ensure_dev((void **)&g_hartree.d_is_imag, &g_hartree.d_is_imag_cap,
+                       (size_t)lmrxx * sizeof(int));
+
+    double *h_cval = (double *)malloc((size_t)lmrxx * sizeof(double));
+    int *h_is_imag = (int *)malloc((size_t)lmrxx * sizeof(int));
+    if (!h_cval || !h_is_imag) {
+      free(h_cval);
+      free(h_is_imag);
+      return;
+    }
+    int lm = 0;
+    double c = 1.0;
+    for (int l = 0; l <= lrxx && lm < lmrxx; ++l) {
+      if (l == 0) {
+        c = 1.0;
+      } else if (l & 1) {
+        c = -c / (double)(2 * l + 1);
+      } else {
+        c = c / (double)(2 * l + 1);
+      }
+      int im = (l & 1);
+      for (int m = -l; m <= l && lm < lmrxx; ++m) {
+        h_cval[lm] = c;
+        h_is_imag[lm] = im;
+        ++lm;
+      }
+    }
+    for (; lm < lmrxx; ++lm) {
+      h_cval[lm] = 0.0;
+      h_is_imag[lm] = 0;
+    }
+
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_igvec, h_igvec_sf,
+                                      3 * (size_t)ngl * sizeof(int),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_g2, h_g2,
+                                      (size_t)ngl * sizeof(double),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_gvec, h_gvec,
+                                      3 * (size_t)ngl * sizeof(double),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_ylmofg, h_ylmofg,
+                                      (size_t)lmrxx * (size_t)ngl * sizeof(double),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_g0, h_g0,
+                                      (size_t)ngl * (size_t)nsp * sizeof(double),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_v0, h_v0,
+                                      (size_t)ngl * (size_t)nsp * sizeof(double),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_vbarg, h_vbarg,
+                                      (size_t)ngl * (size_t)nsp * sizeof(double),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_cval, h_cval,
+                                      (size_t)lmrxx * sizeof(double),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_is_imag, h_is_imag,
+                                      (size_t)lmrxx * sizeof(int),
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
+    free(h_cval);
+    free(h_is_imag);
+
+    hartree_ensure_host((void **)&g_hartree.h_lmrx, &g_hartree.h_lmrx_cap,
+                        (size_t)nsp * sizeof(int));
+    memcpy(g_hartree.h_lmrx, h_lmrx, (size_t)nsp * sizeof(int));
+    memcpy(g_hartree.gbas_sf, h_gbas_sf, 9 * sizeof(double));
+    memcpy(g_hartree.kvec_sf, h_kvec_sf, 3 * sizeof(double));
+    g_hartree.ngl = ngl;
+    g_hartree.nsp = nsp;
+    g_hartree.lmrxx = lmrxx;
+    g_hartree.lrxx = lrxx;
+    g_hartree.s_g2_0 = h_g2[0];
+    g_hartree.s_g2_mid = h_g2[mid_ig];
+    g_hartree.s_g2_end = h_g2[end_ig];
+    g_hartree.s_g0_0 = h_g0[0];
+    g_hartree.s_v0_0 = h_v0[0];
+    g_hartree.s_vbarg_0 = h_vbarg[0];
+    g_hartree.s_ylm_0 = h_ylmofg[0];
+    g_hartree.s_ig0[0] = h_igvec_sf[0];
+    g_hartree.s_ig0[1] = h_igvec_sf[1];
+    g_hartree.s_ig0[2] = h_igvec_sf[2];
+    g_hartree.s_ig_end[0] = h_igvec_sf[3 * end_ig + 0];
+    g_hartree.s_ig_end[1] = h_igvec_sf[3 * end_ig + 1];
+    g_hartree.s_ig_end[2] = h_igvec_sf[3 * end_ig + 2];
+    g_hartree.g_valid = 1;
+    g_hartree.e_valid = 0;
+  }
+
+  /* Group atoms by species */
+  for (int isp = 0; isp < nsp; ++isp) g_hartree.h_sp_count[isp] = 0;
+  for (int iat = 0; iat < nat; ++iat) g_hartree.h_sp_count[h_ispecies[iat] - 1]++;
+  int off = 0;
+  size_t qaug_total = 0;
+  for (int isp = 0; isp < nsp; ++isp) {
+    g_hartree.h_sp_offset[isp] = off;
+    g_hartree.h_qaug_off[isp] = qaug_total;
+    int n_sp = g_hartree.h_sp_count[isp];
+    off += n_sp;
+    qaug_total += (size_t)n_sp * (size_t)(h_lmrx[isp] + 1);
+  }
+  if (qaug_total == 0) qaug_total = 1;
+
+  size_t e_full_bytes = (size_t)ngl * (size_t)nat * sizeof(cuDoubleComplex);
+  int use_cached_e = (e_cache_limit_bytes > 0 && e_full_bytes <= e_cache_limit_bytes);
+  int nat_tile = nat;
+  if (!use_cached_e) {
+    size_t tile_budget = (128ULL << 20);
+    if (e_cache_limit_bytes > 0 && e_cache_limit_bytes < tile_budget) {
+      tile_budget = e_cache_limit_bytes;
+    }
+    size_t per_atom = (size_t)ngl * sizeof(cuDoubleComplex);
+    nat_tile = (int)(tile_budget / per_atom);
+    if (nat_tile < 1) nat_tile = 1;
+    if (nat_tile > nat) nat_tile = nat;
+  }
+
+  int e_hit = g_hartree.e_valid &&
+              g_hartree.e_cached_mode == use_cached_e &&
+              g_hartree.e_nat == nat &&
+              g_hartree.e_ngl == ngl &&
+              g_hartree.e_nsp == nsp &&
+              g_hartree.h_tau0 != nullptr &&
+              g_hartree.h_ispecies != nullptr &&
+              memcmp(g_hartree.h_tau0, h_tau0, 3 * (size_t)nat * sizeof(double)) == 0 &&
+              memcmp(g_hartree.h_ispecies, h_ispecies, (size_t)nat * sizeof(int)) == 0;
+
+  /* Allocate/grow per-call device work buffers */
+  size_t ngl_z = (size_t)ngl * sizeof(cuDoubleComplex);
+  size_t qlm_bytes = (size_t)lmrxx * (size_t)nat * sizeof(double);
+  size_t force_bytes = 3 * (size_t)nat * sizeof(double);
+  size_t qaug_bytes = qaug_total * sizeof(double);
+  size_t sf_bytes = 4 * (size_t)nat * sizeof(double);
+  size_t atom_ord_bytes = (size_t)nat * sizeof(int);
+  size_t e_alloc_bytes = use_cached_e
+      ? e_full_bytes
+      : (size_t)ngl * (size_t)nat_tile * sizeof(cuDoubleComplex);
+  size_t s_bytes = 2 * (size_t)ngl * (size_t)(max_lmrx + 1) * sizeof(double);
+  size_t rtmp_bytes = (size_t)(max_lmrx + 1) * (size_t)nat_tile * sizeof(double);
+
+  hartree_ensure_dev((void **)&g_hartree.d_E, &g_hartree.d_E_cap, e_alloc_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_sf_params, &g_hartree.d_sf_params_cap, sf_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_atom_order, &g_hartree.d_atom_order_cap, atom_ord_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_rho, &g_hartree.d_rho_cap, ngl_z);
+  hartree_ensure_dev((void **)&g_hartree.d_rho2, &g_hartree.d_rho2_cap, ngl_z);
+  hartree_ensure_dev((void **)&g_hartree.d_pot, &g_hartree.d_pot_cap, ngl_z);
+  hartree_ensure_dev((void **)&g_hartree.d_vg, &g_hartree.d_vg_cap, ngl_z);
+  hartree_ensure_dev((void **)&g_hartree.d_q_aug, &g_hartree.d_q_aug_cap, qaug_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_qlm_raw, &g_hartree.d_qlm_raw_cap, qlm_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_S, &g_hartree.d_S_cap, s_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_R_tmp, &g_hartree.d_R_tmp_cap, rtmp_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_vqlm, &g_hartree.d_vqlm_cap, qlm_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_force, &g_hartree.d_force_cap, force_bytes);
+  hartree_ensure_dev((void **)&g_hartree.d_scalars, &g_hartree.d_scalars_cap, 2 * sizeof(double));
+
+  /* Build atom_order if e_hit is false */
+  if (!e_hit) {
+    hartree_ensure_host((void **)&g_hartree.h_atom_order, &g_hartree.h_atom_order_cap, atom_ord_bytes);
+    hartree_ensure_host((void **)&g_hartree.h_tau0, &g_hartree.h_tau0_cap,
+                        3 * (size_t)nat * sizeof(double));
+    hartree_ensure_host((void **)&g_hartree.h_ispecies, &g_hartree.h_ispecies_cap, atom_ord_bytes);
+    int cur_off[256];
+    int *cursor = (nsp <= 256) ? cur_off : (int *)malloc((size_t)nsp * sizeof(int));
+    if (!cursor) return;
+    for (int isp = 0; isp < nsp; ++isp) cursor[isp] = g_hartree.h_sp_offset[isp];
+    for (int iat = 0; iat < nat; ++iat) {
+      int isp = h_ispecies[iat] - 1;
+      g_hartree.h_atom_order[cursor[isp]++] = iat;
+    }
+    if (cursor != cur_off) free(cursor);
+  }
+
+  /* Compute exact cval on host (tiny: lmrxx <= 49) for building Q_aug */
+  double cval_stack[64];
+  double *cval_host = (lmrxx <= 64) ? cval_stack : (double *)malloc((size_t)lmrxx * sizeof(double));
+  if (!cval_host) return;
+  {
+    int lm = 0;
+    double c = 1.0;
+    for (int l = 0; l <= lrxx && lm < lmrxx; ++l) {
+      if (l == 0) c = 1.0;
+      else if (l & 1) c = -c / (double)(2 * l + 1);
+      else c = c / (double)(2 * l + 1);
+      for (int m = -l; m <= l && lm < lmrxx; ++m) cval_host[lm++] = c;
+    }
+    for (; lm < lmrxx; ++lm) cval_host[lm] = 0.0;
+  }
+
+  /* Compute single pinned staging buffer layout (no realloc while DMA active) */
+  auto align16 = [](size_t x) { return (x + 15ULL) & ~15ULL; };
+  size_t off_rho      = 0;
+  size_t off_qaug     = align16(off_rho + ngl_z);
+  size_t off_qlm      = align16(off_qaug + qaug_bytes);
+  size_t off_sf       = align16(off_qlm + qlm_bytes);
+  size_t off_aord     = align16(off_sf + (e_hit ? 0 : sf_bytes));
+  size_t off_h2d_end  = align16(off_aord + (e_hit ? 0 : atom_ord_bytes));
+  size_t off_pot_out  = off_h2d_end;
+  size_t off_vqlm_out = align16(off_pot_out + ngl_z);
+  size_t off_frc_out  = align16(off_vqlm_out + qlm_bytes);
+  size_t off_scl_out  = align16(off_frc_out + force_bytes);
+  size_t pin_total    = align16(off_scl_out + 2 * sizeof(double));
+
+  /* Ensure prior Davidson async H2D from shared pinned buffer has completed */
+  dav_sync_pending_pinned();
+  uint8_t *pin = (uint8_t *)pinned_get(pin_total);
+  memcpy(pin + off_rho, h_rho, ngl_z);
+  memcpy(pin + off_qlm, h_qlm, qlm_bytes);
+
+  /* Pack Q_aug grouped by species */
+  double *h_qaug = (double *)(pin + off_qaug);
+  for (int isp = 0; isp < nsp; ++isp) {
+    int n_sp = g_hartree.h_sp_count[isp];
+    if (n_sp <= 0) continue;
+    int lmrx = h_lmrx[isp];
+    int sp0 = g_hartree.h_sp_offset[isp];
+    double *dst = h_qaug + g_hartree.h_qaug_off[isp];
+    for (int k = 0; k < n_sp; ++k) {
+      int iat = g_hartree.h_atom_order[sp0 + k];
+      const double *qlm_i = h_qlm + (size_t)iat * (size_t)lmrxx;
+      for (int lm = 0; lm < lmrx; ++lm) {
+        dst[(size_t)lm * (size_t)n_sp + (size_t)k] = cval_host[lm] * qlm_i[lm];
+      }
+      dst[(size_t)lmrx * (size_t)n_sp + (size_t)k] = y0;
+    }
+  }
+  if (cval_host != cval_stack) free(cval_host);
+
+  /* Compute vb on host in O(nat) */
+  double vb = 0.0;
+  if (ngamma0 >= 0 && ngamma0 < ngl) {
+    for (int iat = 0; iat < nat; ++iat) {
+      int isp = h_ispecies[iat] - 1;
+      vb += h_qlm[(size_t)iat * (size_t)lmrxx + 0] * y0 *
+            h_v0[(size_t)isp * (size_t)ngl + (size_t)ngamma0];
+    }
+  }
+
+  /* Ensure any prior async pinned DMA on g_dav_h2d_ev is done? Wait: separate stream uses same g_stream in FIFO order */
+  /* Async H2D uploads */
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_rho, pin + off_rho, ngl_z,
+                                    cudaMemcpyHostToDevice, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_rho2, g_hartree.d_rho, ngl_z,
+                                    cudaMemcpyDeviceToDevice, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemsetAsync(g_hartree.d_pot, 0, ngl_z, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_q_aug, pin + off_qaug, qaug_bytes,
+                                    cudaMemcpyHostToDevice, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_qlm_raw, pin + off_qlm, qlm_bytes,
+                                    cudaMemcpyHostToDevice, g_stream));
+
+  int threads = 256;
+  unsigned grid_g = (unsigned)block_grid_1d((size_t)ngl, threads);
+
+  if (!e_hit) {
+    double kartk[3];
+    for (int c = 0; c < 3; ++c) {
+      kartk[c] = h_gbas_sf[c + 0] * h_kvec_sf[0] +
+                 h_gbas_sf[c + 3] * h_kvec_sf[1] +
+                 h_gbas_sf[c + 6] * h_kvec_sf[2];
+    }
+    double *h_sf = (double *)(pin + off_sf);
+    for (int k = 0; k < nat; ++k) {
+      int iat = g_hartree.h_atom_order[k];
+      double tx = h_tau0[3 * (size_t)iat + 0];
+      double ty = h_tau0[3 * (size_t)iat + 1];
+      double tz = h_tau0[3 * (size_t)iat + 2];
+      h_sf[4 * k + 0] = h_gbas_sf[0] * tx + h_gbas_sf[1] * ty + h_gbas_sf[2] * tz;
+      h_sf[4 * k + 1] = h_gbas_sf[3] * tx + h_gbas_sf[4] * ty + h_gbas_sf[5] * tz;
+      h_sf[4 * k + 2] = h_gbas_sf[6] * tx + h_gbas_sf[7] * ty + h_gbas_sf[8] * tz;
+      h_sf[4 * k + 3] = tx * kartk[0] + ty * kartk[1] + tz * kartk[2];
+    }
+    memcpy(pin + off_aord, g_hartree.h_atom_order, atom_ord_bytes);
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_sf_params, pin + off_sf, sf_bytes,
+                                      cudaMemcpyHostToDevice, g_stream));
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(g_hartree.d_atom_order, pin + off_aord, atom_ord_bytes,
+                                      cudaMemcpyHostToDevice, g_stream));
+    if (use_cached_e) {
+      dim3 grd_e(grid_g, (unsigned)nat);
+      kernel_hartree_build_e<<<grd_e, threads, 0, g_stream>>>(
+          ngl, nat, g_hartree.d_igvec, g_hartree.d_sf_params, g_hartree.d_E);
+    }
+    memcpy(g_hartree.h_tau0, h_tau0, 3 * (size_t)nat * sizeof(double));
+    memcpy(g_hartree.h_ispecies, h_ispecies, atom_ord_bytes);
+    g_hartree.e_cached_mode = use_cached_e;
+    g_hartree.e_nat = nat;
+    g_hartree.e_ngl = ngl;
+    g_hartree.e_nsp = nsp;
+    g_hartree.e_valid = 1;
+  }
+
+  const double one_r8 = 1.0;
+  const double zero_r8 = 0.0;
+
+  /* Loop 1: RHO2 and POT */
+  for (int isp = 0; isp < nsp; ++isp) {
+    int n_sp = g_hartree.h_sp_count[isp];
+    if (n_sp <= 0) continue;
+    int lmrx = h_lmrx[isp];
+    int sp0 = g_hartree.h_sp_offset[isp];
+    const double *d_q_sp = g_hartree.d_q_aug + g_hartree.h_qaug_off[isp];
+    for (int k0 = 0; k0 < n_sp; k0 += nat_tile) {
+      int n_tile = n_sp - k0;
+      if (n_tile > nat_tile) n_tile = nat_tile;
+      const cuDoubleComplex *d_E_ptr;
+      if (use_cached_e) {
+        d_E_ptr = g_hartree.d_E + (size_t)(sp0 + k0) * (size_t)ngl;
+      } else {
+        dim3 grd_e(grid_g, (unsigned)n_tile);
+        kernel_hartree_build_e<<<grd_e, threads, 0, g_stream>>>(
+            ngl, n_tile, g_hartree.d_igvec,
+            g_hartree.d_sf_params + 4 * (size_t)(sp0 + k0), g_hartree.d_E);
+        d_E_ptr = g_hartree.d_E;
+      }
+      VESPAW_CUBLAS_CHECK(cublasDgemm(
+          g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+          2 * ngl, lmrx + 1, n_tile,
+          &one_r8,
+          (const double *)d_E_ptr, 2 * ngl,
+          d_q_sp + (size_t)k0, n_sp,
+          &zero_r8,
+          g_hartree.d_S, 2 * ngl));
+      kernel_hartree_loop1_accum<<<grid_g, threads, 0, g_stream>>>(
+          ngl, lmrx, lmrxx, isp,
+          g_hartree.d_is_imag, g_hartree.d_ylmofg,
+          g_hartree.d_g0, g_hartree.d_v0, g_hartree.d_vbarg,
+          (const cuDoubleComplex *)g_hartree.d_S,
+          g_hartree.d_rho2, g_hartree.d_pot);
+    }
+  }
+
+  /* Energy, VG, POT += VG, RHOB, and RHO2 update for Loop 2 */
+  VESPAW_CUDA_CHECK(cudaMemsetAsync(g_hartree.d_scalars, 0, 2 * sizeof(double), g_stream));
+  kernel_hartree_energy_vg<<<grid_g, threads, 0, g_stream>>>(
+      ngl, ngamma0, vb, fpi,
+      g_hartree.d_g2, g_hartree.d_rho,
+      g_hartree.d_rho2, g_hartree.d_pot,
+      g_hartree.d_vg, g_hartree.d_scalars);
+
+  /* Loop 2: VQLM and FORCE */
+  VESPAW_CUDA_CHECK(cudaMemsetAsync(g_hartree.d_vqlm, 0, qlm_bytes, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemsetAsync(g_hartree.d_force, 0, force_bytes, g_stream));
+
+  for (int isp = 0; isp < nsp; ++isp) {
+    int n_sp = g_hartree.h_sp_count[isp];
+    if (n_sp <= 0) continue;
+    int lmrx = h_lmrx[isp];
+    int sp0 = g_hartree.h_sp_offset[isp];
+    if (use_cached_e) {
+      const cuDoubleComplex *d_E_sp = g_hartree.d_E + (size_t)sp0 * (size_t)ngl;
+      const int *d_ord_sp = g_hartree.d_atom_order + sp0;
+      unsigned grid_sp = (unsigned)block_grid_1d((size_t)n_sp, threads);
+      if (lmrx > 0) {
+        kernel_hartree_build_w_vqlm<<<grid_g, threads, 0, g_stream>>>(
+            ngl, lmrx, lmrxx, isp, ngamma0,
+            g_hartree.d_cval, g_hartree.d_is_imag, g_hartree.d_ylmofg,
+            g_hartree.d_g0, g_hartree.d_v0,
+            g_hartree.d_vg, g_hartree.d_rho2,
+            (cuDoubleComplex *)g_hartree.d_S);
+        VESPAW_CUBLAS_CHECK(cublasDgemm(
+            g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            lmrx, n_sp, 2 * ngl,
+            &two_gw,
+            g_hartree.d_S, 2 * ngl,
+            (const double *)d_E_sp, 2 * ngl,
+            &zero_r8,
+            g_hartree.d_R_tmp, lmrx));
+        kernel_hartree_scatter_vqlm<<<grid_sp, threads, 0, g_stream>>>(
+            lmrx, lmrxx, n_sp, d_ord_sp, g_hartree.d_R_tmp, g_hartree.d_vqlm);
+      }
+      for (int alpha = 0; alpha < 3; ++alpha) {
+        kernel_hartree_build_w_force<<<grid_g, threads, 0, g_stream>>>(
+            ngl, lmrx, lmrxx, isp, alpha, y0,
+            g_hartree.d_cval, g_hartree.d_is_imag, g_hartree.d_ylmofg,
+            g_hartree.d_gvec, g_hartree.d_g0, g_hartree.d_v0, g_hartree.d_vbarg,
+            g_hartree.d_vg, g_hartree.d_rho2, g_hartree.d_rho,
+            (cuDoubleComplex *)g_hartree.d_S);
+        VESPAW_CUBLAS_CHECK(cublasDgemm(
+            g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            lmrx + 1, n_sp, 2 * ngl,
+            &two_gw,
+            g_hartree.d_S, 2 * ngl,
+            (const double *)d_E_sp, 2 * ngl,
+            &zero_r8,
+            g_hartree.d_R_tmp, lmrx + 1));
+        kernel_hartree_accum_force<<<grid_sp, threads, 0, g_stream>>>(
+            lmrx, lmrxx, n_sp, alpha, d_ord_sp,
+            g_hartree.d_qlm_raw, g_hartree.d_R_tmp, g_hartree.d_force);
+      }
+    } else {
+      for (int k0 = 0; k0 < n_sp; k0 += nat_tile) {
+        int n_tile = n_sp - k0;
+        if (n_tile > nat_tile) n_tile = nat_tile;
+        const int *d_ord_tile = g_hartree.d_atom_order + sp0 + k0;
+        unsigned grid_t = (unsigned)block_grid_1d((size_t)n_tile, threads);
+        dim3 grd_e(grid_g, (unsigned)n_tile);
+        kernel_hartree_build_e<<<grd_e, threads, 0, g_stream>>>(
+            ngl, n_tile, g_hartree.d_igvec,
+            g_hartree.d_sf_params + 4 * (size_t)(sp0 + k0), g_hartree.d_E);
+        if (lmrx > 0) {
+          kernel_hartree_build_w_vqlm<<<grid_g, threads, 0, g_stream>>>(
+              ngl, lmrx, lmrxx, isp, ngamma0,
+              g_hartree.d_cval, g_hartree.d_is_imag, g_hartree.d_ylmofg,
+              g_hartree.d_g0, g_hartree.d_v0,
+              g_hartree.d_vg, g_hartree.d_rho2,
+              (cuDoubleComplex *)g_hartree.d_S);
+          VESPAW_CUBLAS_CHECK(cublasDgemm(
+              g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+              lmrx, n_tile, 2 * ngl,
+              &two_gw,
+              g_hartree.d_S, 2 * ngl,
+              (const double *)g_hartree.d_E, 2 * ngl,
+              &zero_r8,
+              g_hartree.d_R_tmp, lmrx));
+          kernel_hartree_scatter_vqlm<<<grid_t, threads, 0, g_stream>>>(
+              lmrx, lmrxx, n_tile, d_ord_tile, g_hartree.d_R_tmp, g_hartree.d_vqlm);
+        }
+        for (int alpha = 0; alpha < 3; ++alpha) {
+          kernel_hartree_build_w_force<<<grid_g, threads, 0, g_stream>>>(
+              ngl, lmrx, lmrxx, isp, alpha, y0,
+              g_hartree.d_cval, g_hartree.d_is_imag, g_hartree.d_ylmofg,
+              g_hartree.d_gvec, g_hartree.d_g0, g_hartree.d_v0, g_hartree.d_vbarg,
+              g_hartree.d_vg, g_hartree.d_rho2, g_hartree.d_rho,
+              (cuDoubleComplex *)g_hartree.d_S);
+          VESPAW_CUBLAS_CHECK(cublasDgemm(
+              g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+              lmrx + 1, n_tile, 2 * ngl,
+              &two_gw,
+              g_hartree.d_S, 2 * ngl,
+              (const double *)g_hartree.d_E, 2 * ngl,
+              &zero_r8,
+              g_hartree.d_R_tmp, lmrx + 1));
+          kernel_hartree_accum_force<<<grid_t, threads, 0, g_stream>>>(
+              lmrx, lmrxx, n_tile, alpha, d_ord_tile,
+              g_hartree.d_qlm_raw, g_hartree.d_R_tmp, g_hartree.d_force);
+        }
+      }
+    }
+  }
+
+  /* Single D2H & sync */
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(pin + off_pot_out, g_hartree.d_pot, ngl_z,
+                                    cudaMemcpyDeviceToHost, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(pin + off_vqlm_out, g_hartree.d_vqlm, qlm_bytes,
+                                    cudaMemcpyDeviceToHost, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(pin + off_frc_out, g_hartree.d_force, force_bytes,
+                                    cudaMemcpyDeviceToHost, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(pin + off_scl_out, g_hartree.d_scalars, 2 * sizeof(double),
+                                    cudaMemcpyDeviceToHost, g_stream));
+  VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
+
+  memcpy(h_pot, pin + off_pot_out, ngl_z);
+  memcpy(h_vqlm, pin + off_vqlm_out, qlm_bytes);
+  memcpy(h_force, pin + off_frc_out, force_bytes);
+  double *scl = (double *)(pin + off_scl_out);
+  *ehartree_out = scl[0] * two_gw;
+  *rhob_out = scl[1];
+  if (done_out) *done_out = 1;
 }
 
 } /* extern "C" */

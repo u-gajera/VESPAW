@@ -162,6 +162,20 @@ void vespaw_gpu_fock_qbatch(int nglf, int nr1, int nr2, int nr3, int nstripelx,
                             void *h_xall_q);
 void vespaw_gpu_fock_end(void *h_acc);
 
+/* GPU-accelerated reciprocal-space Hartree solver (POTENTIAL_HARTREE). */
+void vespaw_gpu_hartree(int lmrxx, int lrxx, int ngl, int nsp, int nat,
+                        int ngamma, double gweight,
+                        const int *h_ispecies, const int *h_lmrx,
+                        const double *h_gbas_sf, const double *h_kvec_sf,
+                        const int *h_igvec_sf, const double *h_tau0,
+                        const double *h_g2, const double *h_gvec,
+                        const double *h_ylmofg, const double *h_g0,
+                        const double *h_v0, const double *h_vbarg,
+                        const void *h_rho, const double *h_qlm,
+                        void *h_pot, double *h_vqlm, double *h_force,
+                        double *ehartree_out, double *rhob_out,
+                        int *done_out);
+
 #ifdef __cplusplus
 }
 #endif

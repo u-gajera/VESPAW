@@ -715,4 +715,14 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **`si216` (3 st):** Wall `133.58 s → 133.02 s` (`-0.4%`); `TIMESTEP` `82.43 s → 82.06 s`; `DAV` `76.27 s → 75.89 s`; **Peak RSS `2,432,280 → 2,005,780 KB` (`-17.1%`, `-416.5 MiB`)**.
   - **Verification:** `compute-sanitizer --tool memcheck` **`5/5 PASS (0 errors)`** (`si8_gamma`, `si_tscan`, `si_soc`, `si_stress19`, `si64`); **`7/7`** `VESPAW_GPU_FORCE=1` PASS (including `si_relax` 1/1 in `5m16s`); **`21/21`** non-ASE default GPU regression cases PASS; **`3/3`** 2-rank MPI parity PASS; `0.00e+00 eV` parity on `si64` and `si216`.
 
+### 7.13 PR 14 (`pr14-opt-gpu-vofrho-hartree`) — GPU-Accelerated `POTENTIAL_HARTREE` & OpenMP `XC` / Core Loops
+
+- **Changes (`src/vespaw_gpu_backend.h`, `src/vespaw_gpu_backend.cu`, `src/vespaw_gpu.f90`, `src/vespaw_potential.f90`):**
+  - Offloaded `POTENTIAL_HARTREE` (when `.NOT.TDIPOLE.AND..NOT.TSTRESS`) to GPU via `HartreeWorkspace` and `vespaw_gpu_hartree`: swapped `IAT`/`LM` sums into real `cublasDgemm` calls plus 7 custom CUDA kernels, with exact `CFAC(LM)` real/imag decomposition, static density G-space caching (invalidated in `POTENTIAL_UPDATE`), and cached-`E` / tiled-`E` structure-factor modes (`VESPAW_GPU_HARTREE_E_MB`, default `256 MiB`, automatically tiling `si216` and 400–800+ atom cells).
+  - Parallelized `POTENTIAL_XC` (`IR=1` serial for safe lazy `DFT` init), `POTENTIAL_ADDCORE`, and `POTENTIAL_FPSCORE` using lowercase `!$omp` guarded by work-size thresholds.
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it):** Unprofiled wall **`31.48 s → 30.84 s` (`-2.0%`, `-10.1%` vs. `34.30 s` baseline)**; `POTENTIAL` fell below the 2% `.prot` threshold (was `1.03 s`); `VOFRHO: HARTREE` CPU **`4.9 s → 0.6 s` (`-87.8%`; `6.55 ms` total GPU time)**; `>50ms` inter-step gaps **`3,247.5 → 2,604.5 ms` (`-19.8%`, `-643.0 ms`)**; `T_host_gap` **`5.415 → 4.976 s` (`-8.1%`, `-38.5%` vs. baseline)**; projected H100 wall **`6.230 → 5.816 s` (`-6.6%`, `-35.4%` vs. baseline)**.
+  - **`si216` (3 st, tiled-`E`):** Wall `133.02 → 132.92 s`; `POTENTIAL` CPU **`2.0 → 0.4 s` (`-80%`)**; `VOFRHO: HARTREE` CPU **`1.6 → 0.0 s`**; Peak RSS **`2,005,780 → 1,975,380 KB` (`-1.5%`)**.
+  - **Verification:** `compute-sanitizer --tool memcheck` **`6/6 PASS (0 errors)`** (`si64_cached`, `si64_tiled`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`); **`8/8`** `VESPAW_GPU_FORCE=1` PASS (incl. `si_relax`, `h2o_dipole`); **`4/4`** 2-rank MPI `FORCE=1` PASS (incl. `si_relax`); **`3/3`** bare-shell CPU PASS; **`21/21`** non-ASE default GPU regression cases PASS; `0.00e+00 H` parity on `si64` (cached & tiled) and `si216`.
+
 
