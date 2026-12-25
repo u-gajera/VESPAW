@@ -725,4 +725,16 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **`si216` (3 st, tiled-`E`):** Wall `133.02 → 132.92 s`; `POTENTIAL` CPU **`2.0 → 0.4 s` (`-80%`)**; `VOFRHO: HARTREE` CPU **`1.6 → 0.0 s`**; Peak RSS **`2,005,780 → 1,975,380 KB` (`-1.5%`)**.
   - **Verification:** `compute-sanitizer --tool memcheck` **`6/6 PASS (0 errors)`** (`si64_cached`, `si64_tiled`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`); **`8/8`** `VESPAW_GPU_FORCE=1` PASS (incl. `si_relax`, `h2o_dipole`); **`4/4`** 2-rank MPI `FORCE=1` PASS (incl. `si_relax`); **`3/3`** bare-shell CPU PASS; **`21/21`** non-ASE default GPU regression cases PASS; `0.00e+00 H` parity on `si64` (cached & tiled) and `si216`.
 
+### 7.14 PR 15 (`pr15-opt-gpu-dav-subspace-pipeline`) — Fused Davidson Subspace Pipeline, GPU `DSYEVD` & Compact-Pair `TINV` Symmetrization
+
+- **Changes (`src/vespaw_gpu_backend.h`, `src/vespaw_gpu_backend.cu`, `src/vespaw_gpu.f90`, `src/vespaw_library.f90`, `src/vespaw_cg.f90`):**
+  - Added fused `vespaw_gpu_dav_subspace_step` overlapping CPU `GMAT` canonical orthogonalization behind GPU `SUBBLK2+SUBBLK3` via `cudaEvent`, with Path A (100% GPU-resident `SUBH` + `cusolverDnDsyevd` + device-side Ritz contraction when `2*NACT >= g_min_eig_n` or `VESPAW_GPU_FORCE=1`) and Path B (overlapped direct real `dgemm_`/`dsyevd_` + pinned async `T1/T2` H2D).
+  - Added real symmetric GPU eigensolver `vespaw_gpu_dsyevd` and wired it into `LIB_LAPACK_DSYEV` (`src/vespaw_library.f90`).
+  - Cached compact `TINV` `(ig, -ig)` pair lists in `GsetCacheEntry` and fused pair symmetrization into `kernel_symmetrize_tinv_pair_inplace` (`627 → 323` launches on `si64`).
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it, Path B default):** Unprofiled wall **`30.84 → 29.92 s` (`-3.0%`, `-12.8%` vs. `34.30 s` baseline)**; `DAV` `25.41 → 24.80 s` (`-2.4%`); `T_host_gap` **`4.976 → 3.893 s` (`-21.8%`, `-51.9%` vs. baseline)**; `1–50 ms` gaps **`1,843.2 → 1,181.2 ms` (`-35.9%`)**; `cudaStreamSynchronize` **`623 → 320` (`-48.6%`)**; `H2D+D2H` **`1,412.7 → 1,341.4 MiB` (`-5.0%`)**; projected H100 wall **`5.816 → 4.732 s` (`-18.6%`, `-47.4%` vs. baseline)**.
+  - **`si64` (19 it, Path A `VESPAW_GPU_MIN_EIG=256`, A100/H100 profile):** `T_host_gap` **`3.641 s` (`-26.8%`, `-55.0%` vs. baseline)**; `1–50 ms` gaps **`791.4 ms` (`-57.1%`)**; `H2D+D2H` **`1,271.0 MiB` (`-10.0%`)**; projected H100 wall **`4.594 s` (`-21.0%`, `-49.0%` vs. baseline)**.
+  - **`si216` (3 st, Path A):** Wall `132.92 → 132.90 s`; Peak RSS **`1,975,380 → 1,960,392 KB` (`-0.8%`)**; `|dE| = 0.00e+00 H`.
+  - **Verification:** `compute-sanitizer --tool memcheck` **`6/6 PASS (0 errors)`** (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`); **`7/7`** `VESPAW_GPU_FORCE=1` PASS (incl. `si_relax`); **`1/1`** 2-rank MPI `FORCE=1` `si_relax` PASS; **`21/21`** non-ASE default GPU regression cases PASS; `0.00e+00 H` parity on `si64` (Path B & Path A vs. CPU) and `si216`.
+
 

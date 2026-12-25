@@ -176,6 +176,15 @@ void vespaw_gpu_hartree(int lmrxx, int lrxx, int ngl, int nsp, int nat,
                         double *ehartree_out, double *rhob_out,
                         int *done_out);
 
+/* Real symmetric GPU eigensolver (LIB_LAPACK_DSYEV). */
+void vespaw_gpu_dsyevd(int n, const double *h_h, double *h_e,
+                       double *h_vec, int *info_out);
+
+/* Fused Davidson subspace step (ortho + TINV pair sym + GMAT/SUBH + Ritz). */
+void vespaw_gpu_dav_subspace_step(int nact, int nlock, int lb_1based,
+                                  int update_h, double dcancel, double ecanon,
+                                  double *h_epsact, int *done_out);
+
 #ifdef __cplusplus
 }
 #endif

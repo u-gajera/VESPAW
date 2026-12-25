@@ -2110,6 +2110,8 @@ END MODULE EDFTVAR_MODULE
       REAL(8)                  :: FEFF
       REAL(8)                  :: EFFCONV
       INTEGER(4)               :: NTOT,NACT,NACTOLD,NLOCK,NSURV
+      INTEGER(4)               :: NTASKSK_DAV,THISTASKK_DAV
+      LOGICAL(4)               :: TDONE_SUB
       INTEGER(4)               :: ISWEEP,IB,IB1,IB2,IC,K
       INTEGER(4)               :: IACT(NB),IACTOLD(NB),LOCKIDX(NB)
       COMPLEX(8),ALLOCATABLE   :: PB(:,:,:),HB(:,:,:),OB(:,:,:)
@@ -2474,6 +2476,20 @@ END MODULE EDFTVAR_MODULE
           IF(TDAV_PROJ_GPU) THEN
             CALL VESPAW$GPU_DAV_PROJECTIONS_GPU(NACT)
             CALL VESPAW$GPU_DAV_HPSI_PROJ(2,3,NACT,.TRUE.,.TRUE.)
+            CALL MPE$QUERY('K',NTASKSK_DAV,THISTASKK_DAV)
+            IF(TREALSUB.AND.NTASKSK_DAV.EQ.1) THEN
+              DO K=1,NACT
+                EPSACT(K)=EPS(IACT(K))
+              END DO
+              CALL VESPAW$GPU_DAV_SUBSPACE_STEP(NACT,NLOCK,LB &
+     &            ,(ISWEEP.LT.NSWEEPX),DCANCEL,ECANON,EPSACT(1:NACT),TDONE_SUB)
+              IF(TDONE_SUB) THEN
+                DO K=1,NACT
+                  EPS(IACT(K))=EPSACT(K)
+                END DO
+                CYCLE
+              END IF
+            END IF
             ALLOCATE(RNORMC(NACT,NACT))
             CALL VESPAW$GPU_DAV_ORTHO_AND_RNORM(NACT,NLOCK,LB,RNORMC,DNORM0(1:NACT))
             DNORM0(1:NACT)=MAX(DNORM0(1:NACT),0.D0)

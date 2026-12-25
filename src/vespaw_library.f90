@@ -2286,6 +2286,7 @@ INTEGER(4) :: I,J
 !     **      CAN THUS CAN ACT AS EIGENVECTORS THEMSELVES             **
 !     **                                                              **
 !     ******************************************************************
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_DSYEVD
       IMPLICIT NONE
       LOGICAL(4) ,PARAMETER :: TESSLERR=.FALSE.
       INTEGER(4),INTENT(IN) :: N
@@ -2298,6 +2299,7 @@ INTEGER(4) :: I,J
       INTEGER(4)            :: IWORK_Q(1),LWORK,LIWORK
       INTEGER(4)            :: INFO
       LOGICAL   ,PARAMETER  :: TTEST=.FALSE.
+      LOGICAL(4)            :: TGPUDONE
       REAL(8)               :: DEV
       REAL(8)  ,ALLOCATABLE :: EMAT(:,:)
       INTEGER(4)            :: I
@@ -2312,6 +2314,10 @@ INTEGER(4) :: I,J
         E(1)=H(1,1)
         U(1,1)=1.D0
         RETURN
+      END IF
+      IF(VESPAW$GPU_ENABLED()) THEN
+        CALL VESPAW$GPU_DSYEVD(N,H,E,U,TGPUDONE)
+        IF(TGPUDONE) RETURN
       END IF
       U=0.5D0*(H+TRANSPOSE(H))
       LWORK=-1
