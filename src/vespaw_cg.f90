@@ -753,10 +753,25 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
             ELSE
                CALL CG_UNPACKSUPER(NGL,NDIM,NB,NBH,THIS%PSI0,PSIU)
             END IF
-            CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
-            CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NB,MAP%NPRO &
-                ,PSIU,PROJU)
-            CALL VESPAW$GPU_SET_REAL_WF(.FALSE.)
+            IF(ASSOCIATED(THIS%PROJ).AND..NOT.TPROJWB) THEN
+              IF(NB.EQ.NBH) THEN
+                PROJU(:,1:NB,:)=THIS%PROJ(:,1:NB,:)
+              ELSE
+                DO J_WB=1,NBH
+                  PROJU(1,2*J_WB-1,:)=CMPLX(REAL(THIS%PROJ(1,J_WB,:),KIND=8) &
+     &                                     ,0.D0,KIND=8)
+                  IF(2*J_WB.LE.NB) THEN
+                    PROJU(1,2*J_WB,:)=CMPLX(AIMAG(THIS%PROJ(1,J_WB,:)) &
+     &                                     ,0.D0,KIND=8)
+                  END IF
+                END DO
+              END IF
+            ELSE
+              CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
+              CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NB,MAP%NPRO &
+                  ,PSIU,PROJU)
+              CALL VESPAW$GPU_SET_REAL_WF(.FALSE.)
+            END IF
 
 !           == OCCUPATION WEIGHT FOR DAVIDSON_BLOCK_SWEEP'S PER-BAND       ==
 !           == LOCKING TOLERANCE (SEE THAT ROUTINE'S HEADER COMMENT).      ==
@@ -2922,7 +2937,7 @@ END MODULE EDFTVAR_MODULE
       COMPLEX(8)   , INTENT(IN)   :: DH_(LMNXX_,LMNXX_,NDIMD_,NAT_)
       LOGICAL(4)                  :: TCONV
       INTEGER(4)                  :: NGL,NB,NBH,NPRO
-      INTEGER(4)                  :: NRMMX
+      INTEGER(4)                  :: NRMMX,J_WB
       REAL(8)     ,ALLOCATABLE    :: G2(:) ! (NGL)
       REAL(8)     ,ALLOCATABLE    :: R0(:,:)
       COMPLEX(8)  ,ALLOCATABLE    :: PSIU(:,:,:)  ! (NGL,NDIM,NB) UNPACKED
@@ -2968,10 +2983,25 @@ END MODULE EDFTVAR_MODULE
             ELSE
                CALL CG_UNPACKSUPER(NGL,NDIM,NB,NBH,THIS%PSI0,PSIU)
             END IF
-            CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
-            CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NB,MAP%NPRO &
-                ,PSIU,PROJU)
-            CALL VESPAW$GPU_SET_REAL_WF(.FALSE.)
+            IF(ASSOCIATED(THIS%PROJ)) THEN
+              IF(NB.EQ.NBH) THEN
+                PROJU(:,1:NB,:)=THIS%PROJ(:,1:NB,:)
+              ELSE
+                DO J_WB=1,NBH
+                  PROJU(1,2*J_WB-1,:)=CMPLX(REAL(THIS%PROJ(1,J_WB,:),KIND=8) &
+     &                                     ,0.D0,KIND=8)
+                  IF(2*J_WB.LE.NB) THEN
+                    PROJU(1,2*J_WB,:)=CMPLX(AIMAG(THIS%PROJ(1,J_WB,:)) &
+     &                                     ,0.D0,KIND=8)
+                  END IF
+                END DO
+              END IF
+            ELSE
+              CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
+              CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NB,MAP%NPRO &
+                  ,PSIU,PROJU)
+              CALL VESPAW$GPU_SET_REAL_WF(.FALSE.)
+            END IF
 
             CALL TIMING$CLOCKON('RMM-SWEEP')
             CALL RMM_DIIS_BLOCK_SWEEP(NGL,NB,NDIM,NPRO,CONV,NRMMX,G2,R0 &

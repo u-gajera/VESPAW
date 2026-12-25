@@ -673,4 +673,14 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
    - **Default `pro_budget=4096 MB` Ceiling:** `procache` scales $O(N^2)$ (`232 MB` -> `927 MB` -> `2638 MB` from 64 -> 128 -> 216 atoms) and crosses the `4096 MB` default cap around **~270–280 Si atoms** unless overridden via `VESPAW_GPU_PROCACHE_MB` (still well within 119 GiB unified memory).
    - **Pre-SCF Cold-Start Setup & Sub-`min_eig` CPU Eigensolve:** `si216` spends `52.5 s` in host initialization before step 1, and `NB=472 < min_eig=640` still leaves `DSYEVD` on CPU.
 
+### 7.9 PR 10 (`pr10-opt-skip-redundant-hpsi-proj`) — Eliminate Redundant Post-Solver `HPSI`/`EXPECT` & Pre-Solver `PROJ` Upload
+
+- **Changes:**
+  - `src/vespaw_waves1.f90` (`WAVES$ETOT`): Skip redundant post-solver `WAVES$HPSI` + `NBH × WAVES_OVERLAP` (`W:EXPECT`) when `.NOT.THAMILTON` and `OPTIMIZERTYPE` is `'DAV'`/`'RMM'` with valid `THIS%EIGVAL`, reusing the exact Rayleigh–Ritz eigenvalues directly (cleaning up `THIS%HTBC_NEW` if associated). Also refresh `THIS%PROJ` on `TFIRST .OR. TATOMSMOVE .OR. TSTRESS` (fixing stale projectors after L-BFGS atom/cell moves in `si_relax`).
+  - `src/vespaw_cg.f90` (`DAVIDSON$STATE_BY_BLOCK`, `RMM$STATE_BY_BLOCK`): Unpack `PROJU` directly from `THIS%PROJ` instead of re-uploading `PSIU` to GPU and re-running `CG_PROJECTIONS` right before `vespaw_gpu_dav_begin`.
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it):** Unprofiled GPU wall `34.30 s → 32.73 s` (`-4.6%`, 3-run avg); `nsys` wall `34.88 s → 33.55 s` (`-3.8%`); CPU-only `142.74 s → 133.26 s` (`-6.6%`); `H2D+D2H` **`6,114.0 MiB → 3,935.3 MiB` (`-35.6%`)**; `T_gpu_kern` `26.793 s → 25.776 s`; `T_host_gap` `8.087 s → 7.774 s` (`-3.9%`); kernel launches `6,307 → 6,099`; projected H100 wall `9.002 s → 8.615 s` (`-4.3%`).
+  - **`si216` (3 st):** Wall `138.49 s → 135.23 s` (`-2.4%`); `TIMESTEP` `85.99 s → 83.43 s` (`-3.0%`); `W:EXPECT` (`5.9 s`), `WAVES_PROJECTIONS` (`2.63 s`), and `W:HPSI` (`1.91 s`) eliminated.
+  - **Verification:** `20/20` default regression cases PASS (after `si_relax` projector-refresh fix), `5/5` forced GPU (`VESPAW_GPU_FORCE=1`) PASS, `3/3` 2-rank MPI parity PASS, `0.00e+00 eV` CPU/GPU/forced-GPU parity on `si64` and `si216`.
+
 

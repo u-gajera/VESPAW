@@ -1723,6 +1723,7 @@ END MODULE WAVES_MODULE
       CHARACTER(16)          :: CENVPREMIXDIAG
       REAL(8)                :: MAXDENMATPREMIX
       INTEGER(4)             :: IATMAXDENMATPREMIX,IATPM
+      LOGICAL(4)             :: TSKIPHPSI
 !     **************************************************************************
       INTEGER(4) ::NTASKS_W,THISTASK_W
       CALL MPE$QUERY('~',NTASKS_W,THISTASK_W)
@@ -1862,7 +1863,7 @@ END MODULE WAVES_MODULE
 !     ==========================================================================
 !     == CALCULATE PROJECTIONS                                                ==
 !     ==========================================================================
-      IF(TFIRST) THEN
+      IF(TFIRST.OR.TATOMSMOVE.OR.TSTRESS) THEN
         CALL WAVES$PROJECTIONS('PSI0')
       END IF
 !
@@ -2412,9 +2413,32 @@ END MODULE WAVES_MODULE
       END IF                                                                 !KAESTNERCG
 !
 !     ==================================================================
-!     ==  EVALUATE H*PSI                                              ==
+!     ==  EVALUATE H*PSI (SKIP WHEN DAV/RMM ALREADY PRODUCED EXACT    ==
+!     ==  RAYLEIGH-RITZ EIGENVALUES AND THAMILTON IS FALSE)           ==
 !     ================================================================== 
-      CALL WAVES$HPSI(NRL,NDIMD,NAT,LMNXX,RHO,DH)
+      TSKIPHPSI=(.NOT.THAMILTON).AND.(OPTIMIZERTYPE.EQ.'DAV' &
+     &                              .OR.OPTIMIZERTYPE.EQ.'RMM')
+      IF(TSKIPHPSI) THEN
+        DO IKPT=1,NKPTL
+          DO ISPIN=1,NSPIN
+            CALL WAVES_SELECTWV(IKPT,ISPIN)
+            IF(.NOT.ASSOCIATED(THIS%EIGVAL)) TSKIPHPSI=.FALSE.
+          ENDDO
+        ENDDO
+      END IF
+      IF(TSKIPHPSI) THEN
+        DO IKPT=1,NKPTL
+          DO ISPIN=1,NSPIN
+            CALL WAVES_SELECTWV(IKPT,ISPIN)
+            IF(ASSOCIATED(THIS%HTBC_NEW)) THEN
+              DEALLOCATE(THIS%HTBC_NEW)
+              NULLIFY(THIS%HTBC_NEW)
+            END IF
+          ENDDO
+        ENDDO
+      ELSE
+        CALL WAVES$HPSI(NRL,NDIMD,NAT,LMNXX,RHO,DH)
+      END IF
       DEALLOCATE(RHO)
       DEALLOCATE(DH)
       DEALLOCATE(DO)
@@ -2433,26 +2457,31 @@ CALL TIMING$CLOCKON('W:EXPECT')
           NBH=THIS%NBH
           NGL=GSET%NGL
           IF(.NOT.ASSOCIATED(THIS%EXPECTVAL))ALLOCATE(THIS%EXPECTVAL(NB))
-          DO IB=1,NBH
-!           == GSET%TINV.AND..NOT.GSET%TSUPER: THE N1=1,N2=2 CALL BELOW    ==
-!           == UNCONDITIONALLY FORCES WAVES_OVERLAP'S OWN NBH.NE.NB-GATED  ==
-!           == PACKED PATH (2 !=1), REGARDLESS OF THE LIVE TSUPER STATE -- ==
-!           == CORRECT ONLY FOR THE LEGACY NBH=(NB+1)/2 PACKING (ONE SLOT  ==
-!           == = 2 BANDS). UNDER TSUPER (NBH=NB, NO PACKING -- SEE         ==
-!           == LGAMMASUPER) EACH IB IS ALREADY ONE INDEPENDENT BAND, SO IT ==
-!           == MUST USE THE SAME N1=1,N2=1 CALL AS A NON-TINV K-POINT.     ==
-            IF(GSET%TINV.AND..NOT.GSET%TSUPER) THEN
-              CALL WAVES_OVERLAP(.FALSE.,NGL,NDIM,1,2 &
+          IF(TSKIPHPSI) THEN
+            EIG(1:NB,IKPT,ISPIN)=THIS%EIGVAL(1:NB)
+            THIS%EXPECTVAL(1:NB)=THIS%EIGVAL(1:NB)
+          ELSE
+            DO IB=1,NBH
+!             == GSET%TINV.AND..NOT.GSET%TSUPER: THE N1=1,N2=2 CALL BELOW    ==
+!             == UNCONDITIONALLY FORCES WAVES_OVERLAP'S OWN NBH.NE.NB-GATED  ==
+!             == PACKED PATH (2 !=1), REGARDLESS OF THE LIVE TSUPER STATE -- ==
+!             == CORRECT ONLY FOR THE LEGACY NBH=(NB+1)/2 PACKING (ONE SLOT  ==
+!             == = 2 BANDS). UNDER TSUPER (NBH=NB, NO PACKING -- SEE         ==
+!             == LGAMMASUPER) EACH IB IS ALREADY ONE INDEPENDENT BAND, SO IT ==
+!             == MUST USE THE SAME N1=1,N2=1 CALL AS A NON-TINV K-POINT.     ==
+              IF(GSET%TINV.AND..NOT.GSET%TSUPER) THEN
+                CALL WAVES_OVERLAP(.FALSE.,NGL,NDIM,1,2 &
+     &                ,THIS%PSI0(:,:,IB),THIS%HPSI(:,:,IB),HAMILTON)
+                EIG(2*IB-1,IKPT,ISPIN)=REAL(HAMILTON(1,1),KIND=8)
+                EIG(2*IB  ,IKPT,ISPIN)=REAL(HAMILTON(2,2),KIND=8)
+              ELSE
+                CALL WAVES_OVERLAP(.FALSE.,NGL,NDIM,1,1 &
      &              ,THIS%PSI0(:,:,IB),THIS%HPSI(:,:,IB),HAMILTON)
-              EIG(2*IB-1,IKPT,ISPIN)=REAL(HAMILTON(1,1),KIND=8)
-              EIG(2*IB  ,IKPT,ISPIN)=REAL(HAMILTON(2,2),KIND=8)
-            ELSE
-              CALL WAVES_OVERLAP(.FALSE.,NGL,NDIM,1,1 &
-     &            ,THIS%PSI0(:,:,IB),THIS%HPSI(:,:,IB),HAMILTON)
-              EIG(IB,IKPT,ISPIN)=REAL(HAMILTON(1,1),KIND=8)
-            END IF
-          ENDDO
-          THIS%EXPECTVAL(:)=EIG(1:NB,IKPT,ISPIN)
+                EIG(IB,IKPT,ISPIN)=REAL(HAMILTON(1,1),KIND=8)
+              END IF
+            ENDDO
+            THIS%EXPECTVAL(:)=EIG(1:NB,IKPT,ISPIN)
+          END IF
         ENDDO
       ENDDO
       DEALLOCATE(HAMILTON)
