@@ -2327,6 +2327,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !     **                                                              **
 !     ******************************************************************
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)             :: IKPT
       INTEGER(4)             :: ISPIN
@@ -2386,6 +2387,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
           TPSI=>THIS%PSI0
           THIS%PSI0=>THIS%PSIM
           THIS%PSIM=>TPSI
+          CALL VESPAW$GPU_PSI_INVALIDATE()
 !          IF(TSTRESS) THEN
 !            THIS%PSI0=THIS%PSI0*CELLSCALE
 !            THIS%PSIM=THIS%PSIM*CELLSCALE
@@ -3609,6 +3611,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !     ******************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)  ,INTENT(IN) :: NFIL 
       INTEGER(4)              :: NTASKS,THISTASK
@@ -5350,6 +5353,7 @@ END MODULE TOTALSPIN_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)  ,INTENT(IN) :: NFIL 
       INTEGER(4)              :: NTASKS,THISTASK
@@ -5631,6 +5635,7 @@ END IF
               CALL PLANEWAVE$SELECT(GSET%ID)
               IF(IWAVE.EQ.1) THEN
                 THIS%PSI0(:,:,:)=PSITMP(:,:,:,ISPIN)
+                CALL VESPAW$GPU_PSI_INVALIDATE()
               END IF
               IF(IWAVE.EQ.2.OR.NWAVE.EQ.1) THEN
                 THIS%PSIM(:,:,:)=PSITMP(:,:,:,ISPIN)

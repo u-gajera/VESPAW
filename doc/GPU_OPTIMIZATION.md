@@ -704,4 +704,15 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **`si216` (3 st):** Wall **`134.81 s → 133.58 s` (`-0.9%`)**; `TIMESTEP` `83.29 s → 82.43 s`; `DAV` `76.99 s → 76.27 s`.
   - **Verification:** `compute-sanitizer --tool memcheck` **`0 errors`** across `si8_gamma`, `si_pbe`, `si_tscan`, and `si_soc`; `6/6` `VESPAW_GPU_FORCE=1` PASS; `21/21` non-ASE default GPU regression cases PASS; `3/3` 2-rank MPI parity PASS; `0.00e+00 eV` parity on `si64` and `si216`.
 
+### 7.12 PR 13 (`pr13-opt-gpu-superpack-psi-residency`) — GPU Super-Wavefunction Pack/Unpack, Persistent PSI Cache & Full-Sphere `TINV` Symmetrization
+
+- **Changes (`src/vespaw_gpu_backend.cu`, `src/vespaw_gpu.f90`, `src/vespaw_fft.f90`, `src/vespaw_cg.f90`, `src/vespaw_waves1.f90`, `src/vespaw_waves2.f90`):**
+  - Added 4-slot LRU content-hashed GPU PSI cache (`g_psi_cache`, capped at `<= 512 MiB` and `<= g_vram_free_init/8`), GPU `kernel_dav_unpacksuper` / `kernel_dav_packsuper`, `vespaw_gpu_dav_begin_packed` / `vespaw_gpu_dav_finish_packed`, and explicit `VESPAW$GPU_PSI_INVALIDATE()` on all host `THIS%PSI0` writes.
+  - Enforced exact `G/-G` Hermitian symmetry on full-sphere `TINV` k-points (`TINV=.TRUE., TSUPER=.FALSE.`) via fused `kernel_dav_precond_apply`, race-free `kernel_symmetrize_tinv_inplace`, and CPU fallback `CG_SYMMETRIZE_TINV` — keeping `g_real_wf=TREALSUB` (full 2× real `cublasDgemm` speed) while mathematically preventing anti-Hermitian PAW ghost states in cell relaxations (`si_relax`).
+  - Hardened async H2D staging (`vespaw_gpu_dav_contract_ritz`, `vespaw_gpu_dav_hpsi`, `pot_cache_get` shadow buffer + eviction sync) and added leading-dimension guards in `vespaw_gpu_zgemm`.
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it):** Unprofiled wall `31.60 s → 31.24 s` pre-sym / **`31.48 s`** post-sym (3-run avg `31.37–31.60 s`; `-8.2%` to `-8.9%` vs. `34.30 s` baseline); `nsys` wall `32.05 s → 31.57 s` (`-1.5%`); **`H2D+D2H` `3,277.8 → 1,390.4 MiB` (`-57.6%`, `-77.3%` vs. `6,114.0 MiB` baseline)**; `T_host_gap` **`5.905 → 5.415 s` (`-8.3%`, `-33.0%` vs. baseline)**; projected H100 wall **`6.756 → 6.230 s` (`-7.8%`, `-30.8%` vs. baseline)**.
+  - **`si216` (3 st):** Wall `133.58 s → 133.02 s` (`-0.4%`); `TIMESTEP` `82.43 s → 82.06 s`; `DAV` `76.27 s → 75.89 s`; **Peak RSS `2,432,280 → 2,005,780 KB` (`-17.1%`, `-416.5 MiB`)**.
+  - **Verification:** `compute-sanitizer --tool memcheck` **`5/5 PASS (0 errors)`** (`si8_gamma`, `si_tscan`, `si_soc`, `si_stress19`, `si64`); **`7/7`** `VESPAW_GPU_FORCE=1` PASS (including `si_relax` 1/1 in `5m16s`); **`21/21`** non-ASE default GPU regression cases PASS; **`3/3`** 2-rank MPI parity PASS; `0.00e+00 eV` parity on `si64` and `si216`.
+
 

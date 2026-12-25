@@ -148,3 +148,53 @@ Analytical **H100 projected wall time** formula:
 3. **`653.7 ms` (`148x`, avg `4.42 ms`):** `M2:0.32MB → M1:0.32MB` — CPU `SUBH` `288×288` `CG_DIAGC8` + `3× CG_MATMUL_C8` (`min_eig=640` on GB10; A100/H100 already offloads `288×288` via `min_eig=192`)
 4. **`363.7 ms` (`17x`, avg `21.39 ms`):** `dav_finish_proj` → `CG_PACKSUPER` (CPU) → `WAVES_DENSITY` (`40+20 MiB` round-trip)
 5. **`268.7 ms` (`151x`) + `219.9 ms` (`480x`) + `153.8 ms` (`148x`):** `dav_residual_norm_proj`, `kernel_dav_apply_atom_op → Kernel2` launch gap, and `GMAT` `144×144` CPU `CG_DIAGC8`
+
+---
+
+## PR 13 — **KEPT** — `pr13-opt-gpu-superpack-psi-residency`
+
+- **Compare / Create PR URL:** https://github.com/u-gajera/VESPAW/compare/pr12-opt-gpu-dav-proj-residency...pr13-opt-gpu-superpack-psi-residency?expand=1
+- **Bottleneck & Hypothesis:**
+  1. On time-reversal-invariant packed super-wavefunction k-points (`NB != NBH`, e.g., `si64`/`si128`/`si216` Gamma), Davidson unpacked `THIS%PSI0` on CPU (`CG_UNPACKSUPER`), uploaded the doubled array (`40.16 MiB` on `si64`), downloaded `40.16 MiB` after the sweep, repacked on CPU (`CG_PACKSUPER`), and re-uploaded `20.08 MiB` for `WAVES_DENSITY`/`WAVES_FORCE`.
+  2. Added a 4-slot LRU content-hashed GPU PSI cache (`g_psi_cache`, capped at `<= 512 MiB` and `<= g_vram_free_init/8`), GPU `kernel_dav_unpacksuper` / `kernel_dav_packsuper`, `vespaw_gpu_dav_begin_packed` / `vespaw_gpu_dav_finish_packed`, and explicit `VESPAW$GPU_PSI_INVALIDATE()` on all host `THIS%PSI0` writes.
+  3. **Correctness bug caught & fixed during verification:** `si_relax` (`lbfgs_cell` / `lbfgs_stress`) failed under `VESPAW_GPU_FORCE=1` on Geometry #2 because full-sphere `TINV` k-points (`TINV=.TRUE., TSUPER=.FALSE.`) can accumulate anti-Hermitian roundoff noise under `g_real_wf=1` (discarding `Im(<PB|O|D>)` and `Im(<P|D>)`), creating spurious PAW ghost states (`-22 eV`). Restored `g_real_wf=TREALSUB` (keeping full 2× real `cublasDgemm` speed on `si64`/`si128`/`si216`) and enforced exact `G/-G` Hermitian symmetry on full-sphere `TINV` k-points via `kernel_dav_precond_apply`, race-free `kernel_symmetrize_tinv_inplace` (`vespaw_gpu_dav_ortho_and_rnorm`, `vespaw_gpu_dav_subtract`, `vespaw_gpu_dav_contract_ritz`), and CPU fallback `CG_SYMMETRIZE_TINV`. Also fixed 4 async H2D staging / stride-safety defects in `src/vespaw_gpu_backend.cu` (`dav_contract_ritz`, `dav_hpsi`, `pot_cache_get` shadow buffer + eviction sync, `vespaw_gpu_zgemm` leading-dimension guard).
+  - **A100/H100 vs. GB10 impact:** Eliminates **`-1,887.4 MiB` (`-57.6%`)** of PCIe H2D+D2H transfer volume (`-77.3%` vs. baseline!), cuts `T_host_gap` by **`-8.3%`** (`-33.0%` vs. baseline), reduces projected H100 wall by **`-7.8%`** (`-30.8%` vs. baseline), and cuts `si216` peak host RSS by **`-416.5 MiB` (`-17.1%`)**.
+- **Files Changed:**
+  - `src/vespaw_gpu_backend.cu` (`g_psi_cache`, `d_minusg`, `kernel_dav_unpacksuper`, `kernel_dav_packsuper`, `vespaw_gpu_dav_begin_packed`, `vespaw_gpu_dav_finish_packed`, `vespaw_gpu_psi_cache_invalidate`, `kernel_symmetrize_tinv_inplace`, fused `G/-G` symmetrization in `kernel_dav_precond_apply`, async H2D staging + `pot_cache_get` + `vespaw_gpu_zgemm` guards)
+  - `src/vespaw_gpu.f90` (`VESPAW$GPU_PSI_INVALIDATE`, `VESPAW$GPU_DAV_BEGIN_PACKED`, `VESPAW$GPU_DAV_FINISH_PACKED`)
+  - `src/vespaw_fft.f90` (`PLANEWAVE$GPU_DAV_BEGIN_PACKED_TRY`)
+  - `src/vespaw_cg.f90` (`TPACKED_FAST` in `DAVIDSON$STATE_BY_BLOCK`, `NBH_IN` in `DAVIDSON_BLOCK_SWEEP`, `CG_SYMMETRIZE_TINV` on CPU/hybrid full-sphere `TINV` paths, `VESPAW$GPU_PSI_INVALIDATE()` on host writes)
+  - `src/vespaw_waves1.f90`, `src/vespaw_waves2.f90` (`VESPAW$GPU_PSI_INVALIDATE()` on host `THIS%PSI0` writes)
+  - `doc/GPU_OPTIMIZATION.md`, `OPTIMIZATION_LOG.md`
+
+### Before vs. After Table
+
+| Metric | PR 12 (`a059b9d`) | PR 13 (`pr13-opt-gpu-superpack-psi-residency`) | Delta (vs. Baseline `70a392d`) |
+|---|---:|---:|---:|
+| **`si64` unprofiled `si.prot` wall (3-run avg)** | `31.60 s` | **`31.24 s`** pre-sym / **`31.48 s`** post-sym (`31.37–31.60 s`) | **`-0.4%` to `-1.1%`** (`-8.2%` to `-8.9%` vs. `34.30 s`) |
+| **`si64` `DAV` (`.prot`)** | `25.55 s` | **`25.22 s`** pre-sym / **`25.44 s`** post-sym | `-0.4%` to `-1.3%` |
+| **`si64` `nsys` `si.prot` wall** | `32.05 s` | **`31.57 s`** | **`-1.5%`** (`-9.5%` vs. `34.88 s`) |
+| **`si64` `T_gpu_kern` (GEMM / FFT / Custom)** | `26.145 s` (`22.847 / 2.242 / 1.056`) | `26.155 s` (`22.847 / 2.244 / 1.064`) | `+0.04%` |
+| **`si64` `T_host_gap` (`Wall - T_gpu_kern`)** | `5.905 s` | **`5.415 s`** | **`-8.3%`** (`-33.0%` vs. `8.087 s`) |
+| **`si64` H2D + D2H bytes (calls)** | `3,277.8 MiB` (`1,806`) | **`1,390.4 MiB`** (`1,751`) | **`-57.6%`** (`-77.3%` vs. `6,114.0 MiB`) |
+| **`si64` H2D / D2H breakdown** | `2,143.4 / 1,134.4 MiB` | **`637.5 / 752.9 MiB`** | **`-70.3%` / `-33.6%`** |
+| **`si64` `StreamSync` / `EventSync` / `DeviceSync`** | `583` / `23` / `—` | **`583` / `23` / `8`** | (unchanged from PR 12) |
+| **`si64` `cudaMemsetAsync` bytes** | `17.73 MiB` | `17.73 MiB` | (99.96% eliminated in PR 11) |
+| **`si64` Projected H100 wall** | `6.756 s` | **`6.230 s`** | **`-7.8%`** (`-30.8%` vs. `9.002 s`) |
+| **`si216` wall / `TIMESTEP` / `DAV` (3 steps)** | `133.58 s` / `82.43 s` / `76.27 s` | **`133.02 s`** / **`82.06 s`** / **`75.89 s`** | **`-0.4%` / `-0.4%` / `-0.5%`** |
+| **`si216` Peak RSS** | `2,432,280 KB` | **`2,005,780 KB`** | **`-17.1%` (`-416.5 MiB`)** |
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new` (`exit 0`)
+- [x] `compute-sanitizer --tool memcheck` (`VESPAW_GPU_FORCE=1`): **`5/5 PASS (0 errors)`** on `si8_gamma`, `si_tscan`, `si_soc`, `si_stress19` (`E = -216.80120592 eV`), and `si64`
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`7/7 PASS`** (`si_relax` 1/1 in `5m16s`, `ideal 17 it`, `lbfgs_atoms 42 it`, `lbfgs_cell 72 it`, `lbfgs_stress 50 it`, spread `0`; `si8_gamma`, `si_pbe`, `si_forces` E diff `1.28e-11 Ha` / F diff `4.92e-11 Ha/bohr`, `si_tscan`, `si_soc`, `si_hybrid` spread `0`)
+- [x] Full non-ASE regression suite (default hybrid GPU): **`21/21 PASS`** (`21/23` total; `yaml_frontend`/`yaml_raw` require ASE)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2`): **`3/3 PASS`** (`si8_gamma`, `si_hybrid`, `si_relax`)
+- [x] CPU vs. GPU Auto parity on `si64`: **`0.00e+00 eV`** (`-6936.63019397 eV`, gap `0.690730 eV`, `Fmax = 0.00211350 eV/A`); `si216`: **`0.00e+00 eV`** (`-21296.76614310 eV`)
+
+### Post-PR-13 Top Remaining A100/H100 Bottlenecks (`si64`, `T_host_gap = 5.415 s`, `T_H100 = 6.230 s`)
+1. **`2,153.0 ms` (`19x`, avg `113.3 ms`):** Inter-step CPU `POTENTIAL` (`VOFRHO: HARTREE`), `W:SPHERE`, `W:DENMAT`, `W:FORCE` (**~35% of projected H100 wall**)
+2. **`690.8 ms` (`9x`):** First-step CUDA/cuBLAS JIT init + step-1 setup
+3. **`641.7 ms` (`148x`):** CPU `SUBH` `288×288` `CG_DIAGC8` + `3× CG_MATMUL_C8` (`min_eig=640` on GB10; A100/H100 already offloads `288×288`)
+4. **`D2H 20.080 MiB × 27 = 542.15 MiB (124.34 ms)` vs. `H2D 20.080 MiB × 24 = 481.91 MiB (8.65 ms)`:** Pageable host staging on remaining `20 MiB` D2H copies
+5. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`)**

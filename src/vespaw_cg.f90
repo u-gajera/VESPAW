@@ -42,7 +42,8 @@ END MODULE CG_INTERFACE_MODULE
 !     ******************************************************************
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
+     &                             ,VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)   , INTENT(IN)   :: NRL_
       INTEGER(4)   , INTENT(IN)   :: NDIMD_
@@ -152,6 +153,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
             END IF
             CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NBH,MAP%NPRO &
                 ,THIS%PSI0,THIS%PROJ)
+            CALL VESPAW$GPU_PSI_INVALIDATE()
             DEALLOCATE(R0)
             DEALLOCATE(PSIU)
             DEALLOCATE(PROJU)
@@ -371,6 +373,8 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
       END IF
       ALLOCATE(HPSI(NGL,NDIM,NBH))
       ALLOCATE(OPSI(NGL,NDIM,NBH))
+!     == Full-sphere TINV k-points enforce exact G/-G Hermitian symmetry   ==
+!     == during preconditioning/ortho/contraction so g_real_wf=1 is exact. ==
       CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
       CALL WAVES_HPSI_OPSI(MAP,GSET,ISPIN,NGL,NDIM,NDIMD,NB,NBH,NPRO,LMNXX,NAT &
      &                    ,NRL,PSI,V(1,ISPIN),R0,PROJ,DH,HPSI,OPSI)
@@ -447,6 +451,9 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
       ALLOCATE(PSIROT(NGL,NDIM,NB))
       CALL LIB$MATMULC8(NGL*NDIM,NB,NB,PSI,SUBVEC,PSIROT)
       PSI=PSIROT
+      IF(TREALSUB.AND..NOT.GSET%TSUPER.AND.NDIM.EQ.1) THEN
+        CALL CG_SYMMETRIZE_TINV(NGL,NB,PSI(:,1,1:NB))
+      END IF
       DEALLOCATE(PSIROT)
 
       ALLOCATE(PROJROT(NDIM,NB,NPRO))
@@ -476,6 +483,10 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
       IF(TRET_HO.AND.NB.EQ.NBH) THEN
         CALL LIB$MATMULC8(NGL*NDIM,NB,NB,HPSI,SUBVEC,HPSI_OUT)
         CALL LIB$MATMULC8(NGL*NDIM,NB,NB,OPSI,SUBVEC,OPSI_OUT)
+        IF(TREALSUB.AND..NOT.GSET%TSUPER.AND.NDIM.EQ.1) THEN
+          CALL CG_SYMMETRIZE_TINV(NGL,NB,HPSI_OUT)
+          CALL CG_SYMMETRIZE_TINV(NGL,NB,OPSI_OUT)
+        END IF
         DEALLOCATE(HPSI)
         DEALLOCATE(OPSI)
         THO_VALID=.TRUE.
@@ -497,7 +508,8 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
 !     ******************************************************************
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
+     &                             ,VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)   , INTENT(IN)   :: NRL_
       INTEGER(4)   , INTENT(IN)   :: NDIMD_
@@ -745,14 +757,8 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
 !           == SUPER-WAVE-FUNCTION SUPPORT: SEE CG$STATE_BY_STATE FOR THE   ==
 !           == FULL RATIONALE -- UNPACK ONCE, RUN ON GENUINE SINGLE-BAND   ==
 !           == ARRAYS, REPACK BEFORE RETURNING.                            ==
-            ALLOCATE(PSIU(NGL,NDIM,NB))
-            ALLOCATE(PROJU(NDIM,NB,NPRO))
             TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
-            IF(NB.EQ.NBH) THEN
-               PSIU=THIS%PSI0
-            ELSE
-               CALL CG_UNPACKSUPER(NGL,NDIM,NB,NBH,THIS%PSI0,PSIU)
-            END IF
+            ALLOCATE(PROJU(NDIM,NB,NPRO))
             IF(ASSOCIATED(THIS%PROJ).AND..NOT.TPROJWB) THEN
               IF(NB.EQ.NBH) THEN
                 PROJU(:,1:NB,:)=THIS%PROJ(:,1:NB,:)
@@ -767,22 +773,21 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
                 END DO
               END IF
             ELSE
+              ALLOCATE(PSIU(NGL,NDIM,NB))
+              IF(NB.EQ.NBH) THEN
+                PSIU=THIS%PSI0
+              ELSE
+                CALL CG_UNPACKSUPER(NGL,NDIM,NB,NBH,THIS%PSI0,PSIU)
+              END IF
               CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
               CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NB,MAP%NPRO &
                   ,PSIU,PROJU)
               CALL VESPAW$GPU_SET_REAL_WF(.FALSE.)
+              DEALLOCATE(PSIU)
             END IF
 
 !           == OCCUPATION WEIGHT FOR DAVIDSON_BLOCK_SWEEP'S PER-BAND       ==
 !           == LOCKING TOLERANCE (SEE THAT ROUTINE'S HEADER COMMENT).      ==
-!           == DEFAULT (VESPAW_EDFT_LIVE_LOCKING UNSET): HARDCODED TO 1.0  ==
-!           == (FULL WEIGHT, EVERY BAND) -- AN EXACT NO-OP, THE SMOOTH     ==
-!           == RAMP BELOW REDUCES TO EFFCONV=CONV/1=CONV, BIT FOR BIT      ==
-!           == IDENTICAL TO THE UNWEIGHTED CRITERION THIS REPLACES.        ==
-!           == WITH VESPAW_EDFT_LIVE_LOCKING SET: REAL, ALREADY-TRUSTED    ==
-!           == DYNOCC OCCUPATIONS (OCCALL, FETCHED ABOVE), NORMALIZED BY   ==
-!           == FMAX *AND* WKPT(IKPT) TO [0,1] -- THIS ACTUALLY AFFECTS     ==
-!           == CONVERGENCE.                                                ==
             ALLOCATE(FWEIGHT(NB))
             IF(TEDFTLIVELOCK) THEN
               FWEIGHT(:)=OCCALL(:,IKPT,ISPIN) &
@@ -792,8 +797,21 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
             END IF
 
             CALL TIMING$CLOCKON('DAV-SWEEP')
-            CALL DAVIDSON_BLOCK_SWEEP(NGL,NB,NDIM,NPRO,CONV,NSWEEPX,G2,R0 &
-                ,THIS%EIGVAL,PSIU,PROJU,FWEIGHT,TCONV)
+            IF(.NOT.TEDFTHAUXACTIVE.AND.ASSOCIATED(THIS%PROJ) &
+     &         .AND..NOT.TPROJWB.AND.NB.GT.1 &
+     &         .AND.(NB.EQ.NBH.OR.(NDIM.EQ.1.AND..NOT.GSET%TSUPER))) THEN
+              CALL DAVIDSON_BLOCK_SWEEP(NGL,NB,NBH,NDIM,NPRO,CONV,NSWEEPX &
+     &            ,G2,R0,THIS%EIGVAL,THIS%PSI0,PROJU,FWEIGHT,TCONV)
+            ELSE
+              ALLOCATE(PSIU(NGL,NDIM,NB))
+              IF(NB.EQ.NBH) THEN
+                PSIU=THIS%PSI0
+              ELSE
+                CALL CG_UNPACKSUPER(NGL,NDIM,NB,NBH,THIS%PSI0,PSIU)
+              END IF
+              CALL DAVIDSON_BLOCK_SWEEP(NGL,NB,NB,NDIM,NPRO,CONV,NSWEEPX &
+     &            ,G2,R0,THIS%EIGVAL,PSIU,PROJU,FWEIGHT,TCONV)
+            END IF
             CALL TIMING$CLOCKOFF('DAV-SWEEP')
             DEALLOCATE(FWEIGHT)
 
@@ -868,10 +886,13 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
               DEALLOCATE(HAUXEIG)
             END IF
 
-            IF(NB.EQ.NBH) THEN
-               THIS%PSI0=PSIU
-            ELSE
-               CALL CG_PACKSUPER(NGL,NDIM,NB,NBH,PSIU,THIS%PSI0)
+            IF(ALLOCATED(PSIU)) THEN
+              IF(NB.EQ.NBH) THEN
+                 THIS%PSI0=PSIU
+              ELSE
+                 CALL CG_PACKSUPER(NGL,NDIM,NB,NBH,PSIU,THIS%PSI0)
+              END IF
+              CALL VESPAW$GPU_PSI_INVALIDATE()
             END IF
             IF(.NOT.TPROJWB) THEN
               IF(NB.EQ.NBH) THEN
@@ -902,7 +923,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
      &              ,' MAX|PROJ(IAT=8,JUST-WRITTEN)|=',NORM8WB
             END IF
             DEALLOCATE(R0)
-            DEALLOCATE(PSIU)
+            IF(ALLOCATED(PSIU)) DEALLOCATE(PSIU)
             DEALLOCATE(PROJU)
          END DO
       END DO
@@ -995,7 +1016,8 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
 !     ******************************************************************
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
+     &                             ,VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)                :: NTASKSEDFT,THISTASKEDFT
       INTEGER(4)   , INTENT(IN)      :: NRL_
@@ -1298,7 +1320,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
             ELSE
               ALLOCATE(FWEIGHT(NB))
               FWEIGHT(:)=1.D0
-              CALL DAVIDSON_BLOCK_SWEEP(NGL,NB,NDIM,NPRO,CONV,NSWEEPX,G2,R0 &
+              CALL DAVIDSON_BLOCK_SWEEP(NGL,NB,NB,NDIM,NPRO,CONV,NSWEEPX,G2,R0 &
                   ,THIS%EIGVAL,PSIU,PROJU,FWEIGHT,TCONV)
               DEALLOCATE(FWEIGHT)
             END IF
@@ -1421,6 +1443,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
             ELSE
                CALL CG_PACKSUPER(NGL,NDIM,NB,NBH,PSINAT,THIS%PSI0)
             END IF
+            CALL VESPAW$GPU_PSI_INVALIDATE()
             DEALLOCATE(PSINAT)
             CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NBH,MAP%NPRO &
                 ,THIS%PSI0,THIS%PROJ)
@@ -1520,6 +1543,7 @@ END MODULE EDFTVAR_MODULE
       USE WAVES_MODULE
       USE EDFTVAR_MODULE
       USE MPE_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)                :: NTASKSEDFT,THISTASKEDFT
       INTEGER(4)   , INTENT(IN)   :: NRL_
@@ -1860,6 +1884,7 @@ END MODULE EDFTVAR_MODULE
           ELSE
             CALL CG_PACKSUPER(NGL,NDIM,NB,NBH,PSINEW,THIS%PSI0)
           END IF
+          CALL VESPAW$GPU_PSI_INVALIDATE()
           CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NBH,MAP%NPRO &
      &                          ,THIS%PSI0,THIS%PROJ)
           DEALLOCATE(R0,PSIU,PSINEW,PROJU,OPSI,HPHYS,CMAT,SMAT,UMAT,EVAL)
@@ -1979,8 +2004,8 @@ END MODULE EDFTVAR_MODULE
       END SUBROUTINE EDFT_BUILDHPHYS
 !
 !     ..................................................................
-      SUBROUTINE DAVIDSON_BLOCK_SWEEP(NGL,NB,NDIM,NPRO,CONV,NSWEEPX,G2,R0 &
-     &                                ,EPS,PSI,PROJ,F,TCONV)
+      SUBROUTINE DAVIDSON_BLOCK_SWEEP(NGL,NB,NBH_IN,NDIM,NPRO,CONV &
+     &                                ,NSWEEPX,G2,R0,EPS,PSI,PROJ,F,TCONV)
 !     ******************************************************************
 !     ** BLOCKED DAVIDSON ITERATIVE DIAGONALIZER (KRESSE & FURTHMUELLER, **
 !     ** COMP. MATER. SCI. 6, 15 (1996)) WITH BAND LOCKING/DEFLATION.    **
@@ -2067,6 +2092,7 @@ END MODULE EDFTVAR_MODULE
       INTEGER(4)               :: IDIMP
       INTEGER(4),INTENT(IN)    :: NGL
       INTEGER(4),INTENT(IN)    :: NB
+      INTEGER(4),INTENT(IN)    :: NBH_IN
       INTEGER(4),INTENT(IN)    :: NDIM
       INTEGER(4),INTENT(IN)    :: NPRO
       REAL(8)   ,INTENT(IN)    :: CONV
@@ -2074,7 +2100,7 @@ END MODULE EDFTVAR_MODULE
       REAL(8)   ,INTENT(IN)    :: G2(NGL)
       REAL(8)   ,INTENT(IN)    :: R0(3,NAT)
       REAL(8)   ,INTENT(INOUT) :: EPS(NB)
-      COMPLEX(8),INTENT(INOUT) :: PSI(NGL,NDIM,NB)
+      COMPLEX(8),INTENT(INOUT) :: PSI(NGL,NDIM,NBH_IN)
       COMPLEX(8),INTENT(INOUT) :: PROJ(NDIM,NB,NPRO)
       REAL(8)   ,INTENT(IN)    :: F(NB)
       LOGICAL(4),INTENT(OUT)   :: TCONV
@@ -2088,6 +2114,7 @@ END MODULE EDFTVAR_MODULE
       INTEGER(4)               :: IACT(NB),IACTOLD(NB),LOCKIDX(NB)
       COMPLEX(8),ALLOCATABLE   :: PB(:,:,:),HB(:,:,:),OB(:,:,:)
       COMPLEX(8),ALLOCATABLE   :: D(:,:,:),HD(:,:,:),OD(:,:,:),W(:,:,:)
+      COMPLEX(8),ALLOCATABLE   :: PSI_CPU(:,:,:)
       COMPLEX(8),ALLOCATABLE   :: PRB(:,:,:),PD(:,:,:),PWORK(:,:,:)
       REAL(8)   ,ALLOCATABLE   :: EPSACT(:),RNORMACT(:)
       COMPLEX(8),ALLOCATABLE   :: SUBH(:,:),SUBO(:,:),SUBVEC(:,:)
@@ -2200,6 +2227,8 @@ END MODULE EDFTVAR_MODULE
       ALLOCATE(GMAT(NB,NB),GVEC(NB,NB),TMAT(NB,NB),CMAT(NB,NB))
       ALLOCATE(GEIG(NB),DNORM0(NB),DSCALE(NB))
 
+!     == Full-sphere TINV k-points enforce exact G/-G Hermitian symmetry   ==
+!     == during preconditioning/ortho/contraction so g_real_wf=1 is exact. ==
       CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
       CALL FOCK$GETL4('ON',TFOCK)
       NACE_DAV=0
@@ -2218,12 +2247,12 @@ END MODULE EDFTVAR_MODULE
         IF(.NOT.TPROHIT) CALL WAVES_FULLPRO_GPU(MAP,GSET,NAT,R0,NGL,NPRO,TPROHIT)
         IF(TPROHIT) THEN
           IF(TBUCKET) THEN
-            CALL PLANEWAVE$GPU_DAV_BEGIN_TRY(NGL,NDIM,NB,NPRO,NRL,GSET%TSUPER &
-     &         ,.TRUE.,G2,GSET%BUCKET,V(1,ISPIN),PSI,TDAV_GPU)
+            CALL PLANEWAVE$GPU_DAV_BEGIN_PACKED_TRY(NGL,NDIM,NB,NBH_IN,NPRO &
+     &         ,NRL,GSET%TSUPER,.TRUE.,G2,GSET%BUCKET,V(1,ISPIN),PSI,TDAV_GPU)
           ELSE
             BKT_DUMMY(1)=0.D0
-            CALL PLANEWAVE$GPU_DAV_BEGIN_TRY(NGL,NDIM,NB,NPRO,NRL,GSET%TSUPER &
-     &         ,.FALSE.,G2,BKT_DUMMY,V(1,ISPIN),PSI,TDAV_GPU)
+            CALL PLANEWAVE$GPU_DAV_BEGIN_PACKED_TRY(NGL,NDIM,NB,NBH_IN,NPRO &
+     &         ,NRL,GSET%TSUPER,.FALSE.,G2,BKT_DUMMY,V(1,ISPIN),PSI,TDAV_GPU)
           END IF
           IF(TDAV_GPU.AND.LTSCANDELOC) THEN
             ALLOCATE(GVEC_DAV(3,NGL))
@@ -2356,8 +2385,13 @@ END MODULE EDFTVAR_MODULE
       ELSE
         ALLOCATE(PB(NGL,NDIM,NB),HB(NGL,NDIM,NB),OB(NGL,NDIM,NB))
         ALLOCATE(D(NGL,NDIM,NB),HD(NGL,NDIM,NB),OD(NGL,NDIM,NB))
-        ALLOCATE(W(NGL,NDIM,NB))
-        CALL CG_SUBSPACEROTATE_EX(NGL,NDIM,NB,NB,NPRO,R0,PSI,PROJ,EPS &
+        ALLOCATE(W(NGL,NDIM,NB),PSI_CPU(NGL,NDIM,NB))
+        IF(NBH_IN.EQ.NB) THEN
+          PSI_CPU=PSI
+        ELSE
+          CALL CG_UNPACKSUPER(NGL,NDIM,NB,NBH_IN,PSI,PSI_CPU)
+        END IF
+        CALL CG_SUBSPACEROTATE_EX(NGL,NDIM,NB,NB,NPRO,R0,PSI_CPU,PROJ,EPS &
      &                           ,.TRUE.,HB,OB,THAVE_HO)
         CALL VESPAW$GPU_SET_REAL_WF(TREALSUB)
       END IF
@@ -2375,7 +2409,7 @@ END MODULE EDFTVAR_MODULE
         END IF
         LB=NB-NLOCK+1
         DO K=1,NACT
-          IF(.NOT.TDAV_GPU) PB(:,:,K)=PSI(:,:,IACT(K))
+          IF(.NOT.TDAV_GPU) PB(:,:,K)=PSI_CPU(:,:,IACT(K))
           IF(.NOT.TDAV_PROJ_GPU) PRB(:,K,:)=PROJ(:,IACT(K),:)
           EPSACT(K)=EPS(IACT(K))
         END DO
@@ -2657,6 +2691,9 @@ END MODULE EDFTVAR_MODULE
             ENDDO
           END IF
         END DO
+        IF(NSURV.GT.0.AND.TREALSUB.AND..NOT.GSET%TSUPER.AND.NDIM.EQ.1) THEN
+          CALL CG_SYMMETRIZE_TINV(NGL,NSURV,D(:,1,1:NSURV))
+        END IF
 !       == STAGE THE NEW LOCKS' H/O IMAGES (W IS FREE NOW; D HAS NNEW     ==
 !       == FREE COLUMNS BEHIND THE NSURV CORRECTIONS) BEFORE COMPACTION   ==
 !       == MAY OVERWRITE THEM.                                            ==
@@ -2687,7 +2724,7 @@ END MODULE EDFTVAR_MODULE
           IC=NB-(NLOCK+J)+1
           HB(:,:,IC)=W(:,:,J)
           OB(:,:,IC)=D(:,:,NSURV+J)
-          PB(:,:,IC)=PSI(:,:,LOCKIDX(NLOCK+J))
+          PB(:,:,IC)=PSI_CPU(:,:,LOCKIDX(NLOCK+J))
           PRB(:,IC,:)=PROJ(:,LOCKIDX(NLOCK+J),:)
         END DO
         NLOCK=NLOCK+NNEW
@@ -2745,6 +2782,11 @@ END MODULE EDFTVAR_MODULE
           CALL CG_PROJ_CONTRACT(NDIM,NPRO,(-1.D0,0.D0),PRB,NB,1,NACT &
      &                         ,SACT,NB,1,NACT,(1.D0,0.D0),PD,NB,1)
         END DO
+        IF(TREALSUB.AND..NOT.GSET%TSUPER.AND.NDIM.EQ.1) THEN
+          CALL CG_SYMMETRIZE_TINV(NGL,NACT,D(:,1,1:NACT))
+          CALL CG_SYMMETRIZE_TINV(NGL,NACT,HD(:,1,1:NACT))
+          CALL CG_SYMMETRIZE_TINV(NGL,NACT,OD(:,1,1:NACT))
+        END IF
 !
 !       == NORMALIZE; DROP DIRECTIONS THAT CANCELLED ALMOST COMPLETELY   ==
 !       == (WHAT IS LEFT OF THEM IS ROUNDING NOISE, NOT A DIRECTION)     ==
@@ -2877,6 +2919,9 @@ END MODULE EDFTVAR_MODULE
           CALL LIB$ADDPRODUCTC8(.FALSE.,NG,NGOOD,NACT,D(:,:,1:NGOOD) &
      &                         ,CMAT(1:NGOOD,1:NACT),W(:,:,1:NACT))
         END IF
+        IF(TREALSUB.AND..NOT.GSET%TSUPER.AND.NDIM.EQ.1) THEN
+          CALL CG_SYMMETRIZE_TINV(NGL,NACT,W(:,1,1:NACT))
+        END IF
         CALL CG_PROJ_CONTRACT(NDIM,NPRO,(1.D0,0.D0),PRB,NB,1,NACT &
      &                       ,SUBVEC,2*NB,1,NACT,(0.D0,0.D0),PWORK,NB,1)
         IF(NGOOD.GT.0) THEN
@@ -2884,7 +2929,7 @@ END MODULE EDFTVAR_MODULE
      &                         ,SUBVEC,2*NB,NACT+1,NACT,(1.D0,0.D0),PWORK,NB,1)
         END IF
         DO K=1,NACT
-          PSI(:,:,IACT(K))=W(:,:,K)
+          PSI_CPU(:,:,IACT(K))=W(:,:,K)
           PROJ(:,IACT(K),:)=PWORK(:,K,:)
           EPS(IACT(K))=SUBEPS(K)
         END DO
@@ -2903,6 +2948,10 @@ END MODULE EDFTVAR_MODULE
      &                           ,CMAT(1:NGOOD,1:NACT),W(:,:,1:NACT))
           END IF
           OB(:,:,1:NACT)=W(:,:,1:NACT)
+          IF(TREALSUB.AND..NOT.GSET%TSUPER.AND.NDIM.EQ.1) THEN
+            CALL CG_SYMMETRIZE_TINV(NGL,NACT,HB(:,1,1:NACT))
+            CALL CG_SYMMETRIZE_TINV(NGL,NACT,OB(:,1,1:NACT))
+          END IF
           THAVE_HO=.TRUE.
         ELSE
           THAVE_HO=.FALSE.
@@ -2910,11 +2959,16 @@ END MODULE EDFTVAR_MODULE
       END DO
 
       IF(TDAV_GPU) THEN
-        IF(TDAV_PROJ_GPU) THEN
-          CALL VESPAW$GPU_DAV_FINISH_PROJ(NACT,IACT,NLOCK,LOCKIDX,PSI,PROJ)
+        CALL VESPAW$GPU_DAV_FINISH_PACKED(NACT,IACT,NLOCK,LOCKIDX,NBH_IN &
+     &                                   ,PSI,TDAV_PROJ_GPU,PROJ)
+      ELSE
+        IF(NBH_IN.EQ.NB) THEN
+          PSI=PSI_CPU
         ELSE
-          CALL VESPAW$GPU_DAV_FINISH(NACT,IACT,NLOCK,LOCKIDX,PSI)
+          CALL CG_PACKSUPER(NGL,NDIM,NB,NBH_IN,PSI_CPU,PSI)
         END IF
+        CALL VESPAW$GPU_PSI_INVALIDATE()
+        DEALLOCATE(PSI_CPU)
       END IF
 
       IF(ALLOCATED(PB)) DEALLOCATE(PB,HB,OB,D,HD,OD,W)
@@ -3007,7 +3061,8 @@ END MODULE EDFTVAR_MODULE
 !     ******************************************************************
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
+     &                             ,VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)   , INTENT(IN)   :: NRL_
       INTEGER(4)   , INTENT(IN)   :: NDIMD_
@@ -3096,6 +3151,7 @@ END MODULE EDFTVAR_MODULE
             END IF
             CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NBH,MAP%NPRO &
                 ,THIS%PSI0,THIS%PROJ)
+            CALL VESPAW$GPU_PSI_INVALIDATE()
             DEALLOCATE(R0)
             DEALLOCATE(PSIU)
             DEALLOCATE(PROJU)
@@ -3261,6 +3317,9 @@ END MODULE EDFTVAR_MODULE
             END DO
           END DO
           XCUR(:,:,1:NACT)=XDIIS(:,:,1:NACT)-PHI(:,:,1:NACT)
+          IF(TREALSUB.AND..NOT.GSET%TSUPER.AND.NDIM.EQ.1) THEN
+            CALL CG_SYMMETRIZE_TINV(NGL,NACT,XCUR(:,1,1:NACT))
+          END IF
 
 !         == BATCHED H/O APPLICATION OVER THE BLOCK'S ACTIVE BANDS        ==
           CALL CG_PROJECTIONS(MAP,GSET,NAT,R0,NGL,NDIM,NACT,NPRO &
@@ -4147,6 +4206,29 @@ WRITE(*,*)
       DEALLOCATE(APACK,BPACK)
       RETURN
       END SUBROUTINE CG_PROJ_OVERLAP
+!
+!     ..................................................................
+      SUBROUTINE CG_SYMMETRIZE_TINV(NGL,NCOL,X)
+!     ******************************************************************
+!     ** ENFORCES EXACT G/-G HERMITIAN SYMMETRY X(-G)=CONJG(X(G)) ON  **
+!     ** FULL-SPHERE TINV K-POINTS SO ANTI-HERMITIAN ROUNDOFF MODES   **
+!     ** CANNOT GROW UNDER g_real_wf=1.                               **
+!     ******************************************************************
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)    :: NGL,NCOL
+      COMPLEX(8),INTENT(INOUT) :: X(NGL,NCOL)
+      COMPLEX(8),ALLOCATABLE   :: TMP(:)
+      INTEGER(4)               :: IC
+!     ******************************************************************
+      IF(NGL.LE.0.OR.NCOL.LE.0) RETURN
+      ALLOCATE(TMP(NGL))
+      DO IC=1,NCOL
+        CALL PLANEWAVE$INVERTG(NGL,X(:,IC),TMP)
+        X(:,IC)=0.5D0*(X(:,IC)+TMP)
+      END DO
+      DEALLOCATE(TMP)
+      RETURN
+      END SUBROUTINE CG_SYMMETRIZE_TINV
 !
 !     ..................................................................
       SUBROUTINE CG_MATMUL_C8(TRANSA,TRANSB,M,N,K,A,LDA,B,LDB,C,LDC,TREAL)
