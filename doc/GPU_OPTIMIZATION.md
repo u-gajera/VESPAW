@@ -693,4 +693,15 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **`si216` (3 st):** Wall `135.23 s → 134.81 s` (`-0.3%`); `TIMESTEP` `83.43 s → 83.29 s`.
   - **Verification:** `compute-sanitizer --tool memcheck` **`0 errors`** across `si8_gamma`, `si_tscan` (`+FORCES/STRESS`), `si_hybrid`, and `si_soc`; `5/5` `VESPAW_GPU_FORCE=1` PASS; `21/21` non-ASE default GPU regression cases PASS; `3/3` 2-rank MPI parity PASS; `0.00e+00 eV` parity on `si64` and `si216`.
 
+### 7.11 PR 12 (`pr12-opt-gpu-dav-proj-residency`) — GPU-Resident Davidson Projector Workspace & Zero-Sync Orthogonalization
+
+- **Changes (`src/vespaw_gpu_backend.cu`, `src/vespaw_gpu.f90`, `src/vespaw_cg.f90`):**
+  - Added persistent GPU-resident projector workspace (`d_prb`, `d_pd`, `d_pwork`, `d_hproj`, `d_oproj`, `d_dh_atom`, `d_do_atom`, `d_dnorm0`, atom metadata) in `(npro, nb)` column-major layout with automatic real-`double` fast path when `g_real_wf && trealsub && DH/PROJ real`.
+  - Moved `HPROJ`, `OPROJ`, `dav_projections_gpu`, `DNORM0`, 2-pass Gram–Schmidt orthogonalization (`IPASS=1,2`), and `RNORMC` fully onto GPU with zero intermediate D2H/syncs; fused `SUBBLK2+SUBBLK3` D2H (`vespaw_gpu_dav_subh_blocks`, used by both `TDAV_GPU` paths) and combined final gather/transpose into single-sync `vespaw_gpu_dav_finish_proj`.
+  - Safely falls back to the existing `TDAV_GPU` path for `NDIM=2` spinors, `THYBRID`, and `TFOCK` ACE.
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it):** Unprofiled wall **`32.86 s → 31.60 s` (`-3.8%`, `-7.9%` vs. `34.30 s` baseline)**; `DAV` `26.59 s → 25.55 s` (`-3.9%`); `nsys` wall `33.38 s → 32.05 s` (`-4.0%`); `T_host_gap` **`7.401 s → 5.905 s` (`-20.2%`)**; `H2D+D2H` **`3,935.7 → 3,277.8 MiB` (`-16.7%`, `-34.8%` calls)**; `TotalSync` **`2,314 → 606` (`-73.8%`; `EventSync -97.6%`)**; projected H100 wall **`8.261 s → 6.756 s` (`-18.2%`, `-24.9%` vs. `9.002 s` baseline)**.
+  - **`si216` (3 st):** Wall **`134.81 s → 133.58 s` (`-0.9%`)**; `TIMESTEP` `83.29 s → 82.43 s`; `DAV` `76.99 s → 76.27 s`.
+  - **Verification:** `compute-sanitizer --tool memcheck` **`0 errors`** across `si8_gamma`, `si_pbe`, `si_tscan`, and `si_soc`; `6/6` `VESPAW_GPU_FORCE=1` PASS; `21/21` non-ASE default GPU regression cases PASS; `3/3` 2-rank MPI parity PASS; `0.00e+00 eV` parity on `si64` and `si216`.
+
 

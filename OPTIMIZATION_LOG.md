@@ -101,3 +101,50 @@ Analytical **H100 projected wall time** formula:
 - [x] Full non-ASE regression suite (default hybrid GPU): **`21/21 PASS`** (`21/23` total; `yaml_frontend`/`yaml_raw` require ASE)
 - [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2`): **`3/3 PASS`** (`si8_gamma`, `si_hybrid`, `si_relax`)
 - [x] CPU vs. GPU Auto vs. `VESPAW_GPU_FORCE=1` parity on `si64`: **`0.00e+00 eV`** (`-6936.63019397 eV`), gap `0.690730 eV`, `Fmax = 0.00211350 eV/A`; `si216`: **`0.00e+00 eV`** (`-21296.76614310 eV`)
+
+---
+
+## PR 12 — **KEPT** — `pr12-opt-gpu-dav-proj-residency`
+
+- **Compare / Create PR URL:** https://github.com/u-gajera/VESPAW/compare/pr11-opt-fft-grid2g-no-memset...pr12-opt-gpu-dav-proj-residency?expand=1
+- **Bottleneck & Hypothesis:**
+  - Inside `TDAV_GPU` (`148` sweeps on `si64`), projector arrays (`PRB`, `PD`, `HPROJC`, `OPROJC`) bounced back to the CPU every sweep for `WAVES_HPROJ_ALL`, `WAVES_OPROJ_ALL`, `CG_PROJ_OVERLAP`, `CG_PROJ_CONTRACT`, and `DNORM0`, causing `~1.8 s` of host gap, `~900–1,000` extra `cudaStreamSynchronize`/`cudaEventSynchronize` stalls, and `~660 MiB` of per-sweep H2D+D2H transfers.
+  - Added a persistent GPU-resident Davidson projector workspace (`d_prb`, `d_pd`, `d_pwork`, `d_hproj`, `d_oproj`, `d_dh_atom`, `d_do_atom`, `d_dnorm0`, plus atom metadata) in `(npro, nb)` column-major layout (real `double` when `g_real_wf && trealsub && DH/PROJ real`, else `cuDoubleComplex`), running `HPROJ`, `OPROJ`, `dav_projections_gpu`, `DNORM0`, full 2-pass Gram–Schmidt ortho (`IPASS=1,2`), and `RNORMC` asynchronously on GPU, plus fused `SUBBLK2+SUBBLK3` D2H (`vespaw_gpu_dav_subh_blocks`) and single-sync `vespaw_gpu_dav_finish_proj`.
+  - **A100/H100 vs. GB10 impact:** Eliminates **`-1.496 s` (`-20.2%`)** of host gap, **`-1,708` (`-73.8%`)** total syncs (`EventSync` **`-97.6%`**), **`-657.9 MiB` (`-16.7%`, `-34.8%` calls)** H2D+D2H traffic, and **`-18.2%`** projected H100 wall time (`8.261 → 6.756 s`), while delivering **`-3.8%`** (`-1.26 s`) unprofiled wall speedup on GB10 `si64` and `-1.23 s` on `si216` (3 steps).
+- **Files Changed:**
+  - `src/vespaw_gpu_backend.cu` (persistent projector workspace in `DavWorkspace`, atom-op/dotdiag/gather kernels, `dav_vpsi_vtau_core` + `dav_pw_scalarproduct_dev` + `dav_add_proj_overlap_dev` + `dav_ortho_step_gpu` helpers, 8 new `vespaw_gpu_dav_*` entry points, updated `precond_compact` and `contract_ritz`)
+  - `src/vespaw_gpu.f90` (`ISO_C_BINDING` interfaces, `PUBLIC` exports, and Fortran wrappers for the 8 new `VESPAW$GPU_DAV_*` routines)
+  - `src/vespaw_cg.f90` (`TDAV_PROJ_GPU` fast path in `DAVIDSON_BLOCK_SWEEP` + `VESPAW$GPU_DAV_SUBH_BLOCKS` for both `TDAV_GPU` paths)
+  - `doc/GPU_OPTIMIZATION.md`, `OPTIMIZATION_LOG.md`
+
+### Before vs. After Table
+
+| Metric | PR 11 (`26840f2`) | PR 12 (`pr12-opt-gpu-dav-proj-residency`) | Delta (vs. Baseline `70a392d`) |
+|---|---:|---:|---:|
+| **`si64` unprofiled `si.prot` wall (3-run avg)** | `32.86 s` | **`31.60 s`** (`31.53–31.69 s`; `FORCE=1`: `31.59 s`) | **`-3.8%`** (`-7.9%` vs. `34.30 s`) |
+| **`si64` `DAV` (`.prot`)** | `26.59 s` | **`25.55 s`** | **`-3.9%`** |
+| **`si64` `nsys` `si.prot` wall** | `33.38 s` | **`32.05 s`** | **`-4.0%`** (`-8.1%` vs. `34.88 s`) |
+| **`si64` `T_gpu_kern` (GEMM / FFT / Custom)** | `25.979 s` (`22.689 / 2.244 / 1.046`) | `26.145 s` (`22.847 / 2.242 / 1.056`) | `+0.6%` |
+| **`si64` `T_host_gap` (`Wall - T_gpu_kern`)** | `7.401 s` | **`5.905 s`** | **`-20.2%`** (`-27.0%` vs. `8.087 s`) |
+| **`si64` GPU idle gap (`nsys` span)** | `7,158.2 ms` (`33.361 s`) | **`5,707.4 ms`** (`32.031 s`) | **`-20.3%`** (`-1,450.8 ms`) |
+| **`si64` H2D + D2H bytes (calls)** | `3,935.7 MiB` (`2,772`) | **`3,277.8 MiB`** (`1,806`) | **`-16.7%` bytes / `-34.8%` calls** (`-46.4%` vs. `6,114.0 MiB`) |
+| **`si64` H2D / D2H breakdown** | `2,464.4 / 1,471.3 MiB` | **`2,143.4 / 1,134.4 MiB`** | `-13.0% / -22.9%` |
+| **`si64` `StreamSync` / `EventSync` / Total** | `1,352` / `962` / `2,314` | **`583`** / **`23`** / **`606`** | **`-56.9%` / `-97.6%` / `-73.8%`** |
+| **`si64` `cudaMemsetAsync` bytes** | `16.63 MiB` | `17.73 MiB` | (99.96% eliminated in PR 11) |
+| **`si64` Projected H100 wall** | `8.261 s` | **`6.756 s`** | **`-18.2%`** (`-24.9%` vs. `9.002 s`) |
+| **`si216` wall / `TIMESTEP` / `DAV` (3 steps)** | `134.81 s` / `83.29 s` / `76.99 s` | **`133.58 s`** / **`82.43 s`** / **`76.27 s`** | **`-0.9%` / `-1.0%` / `-0.9%`** |
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new` (`exit 0`)
+- [x] `compute-sanitizer --tool memcheck` (`VESPAW_GPU_FORCE=1`): **`0 errors`** on `si8_gamma` (`proj_is_real=1`, `tsuper=1`), `si_pbe` (`proj_is_real=0`), `si_tscan` (`proj_is_real=0`, `vtau`), and `si_soc` (`ndim=2` fallback)
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`6/6 PASS`** (`si8_gamma`, `si_pbe`, `si_forces` E diff `1.28e-11 Ha`, F diff `4.92e-11 Ha/bohr`, `si_tscan`, `si_soc`, `si_hybrid`)
+- [x] Full non-ASE regression suite (default hybrid GPU): **`21/21 PASS`** (`21/23` total; `yaml_frontend`/`yaml_raw` require ASE)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2`): **`3/3 PASS`** (`si8_gamma`, `si_hybrid`, `si_relax`)
+- [x] CPU vs. GPU Auto vs. `VESPAW_GPU_FORCE=1` parity on `si64`: **`0.00e+00 eV`** (`-6936.63019397 eV`, gap `0.690730 eV`, `Fmax = 0.00211350 eV/A`); `si216`: **`0.00e+00 eV`** (`-21296.76614310 eV`)
+
+### Post-PR-12 Top Host-Gap Breakdown (`si64`, `5.905 s` total)
+1. **`2,231.2 ms` (`19x`, avg `117.43 ms`):** `M2:0.84MB → M1:0.07MB` — `W:SPHERE` + `POTENTIAL` (`VOFRHO`) + `W:FORCE` between `WAVES_DENSITY` and `dav_begin` (**33% of projected H100 wall!**)
+2. **`678.6 ms` (`9x`, avg `75.40 ms`):** `M1:20.08MB → Kernel2`
+3. **`653.7 ms` (`148x`, avg `4.42 ms`):** `M2:0.32MB → M1:0.32MB` — CPU `SUBH` `288×288` `CG_DIAGC8` + `3× CG_MATMUL_C8` (`min_eig=640` on GB10; A100/H100 already offloads `288×288` via `min_eig=192`)
+4. **`363.7 ms` (`17x`, avg `21.39 ms`):** `dav_finish_proj` → `CG_PACKSUPER` (CPU) → `WAVES_DENSITY` (`40+20 MiB` round-trip)
+5. **`268.7 ms` (`151x`) + `219.9 ms` (`480x`) + `153.8 ms` (`148x`):** `dav_residual_norm_proj`, `kernel_dav_apply_atom_op → Kernel2` launch gap, and `GMAT` `144×144` CPU `CG_DIAGC8`
