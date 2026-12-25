@@ -64,3 +64,40 @@ Analytical **H100 projected wall time** formula:
 2. **`952.8 ms` (`148x`, avg `6.4 ms`) + `570.0 ms` (`315x`, avg `1.8 ms`):** `M2:0.32MB → M1:0.32MB/0.16MB` — CPU `WAVES_HPROJ_ALL`/`WAVES_OPROJ_ALL` inside Davidson (`1.52 s` = **18% of H100 wall!**)
 3. **`687.1 ms` (`9x`, avg `76.4 ms`):** `M1:20.08MB → K:Kernel2`
 4. **`497.9 ms` (`296x`) + `477.5 ms` (`17x`):** host gaps before `cudaMemsetAsync` / `dav_finish`
+
+---
+
+## PR 11 — **KEPT** — `pr11-opt-fft-grid2g-no-memset`
+
+- **Compare / Create PR URL:** https://github.com/u-gajera/VESPAW/compare/pr10-opt-skip-redundant-hpsi-proj...pr11-opt-fft-grid2g-no-memset?expand=1
+- **Bottleneck & Hypothesis:**
+  - Post-PR-10 `nsys` profiling of `si64` showed **`43,876.44 MiB` across `1,460` `cudaMemsetAsync` calls** (`227.16 ms`), nearly all zeroing 3D FFT scratch grids (`d_grid3d` / `d_rhor` / `d_r`) before uncoalesced scatter kernels (`kernel_scatter_idx3d`, `kernel_scatter_tsuper_mapped`, `kernel_scatter_grad3_idx3d`).
+  - Cached inverse grid maps (`d_grid2g` and `d_grid2tsuper`, plus host `h_idx3d` for zero-D2H `tsuper` build) inside `GsetCacheEntry`, replacing all 12 `cudaMemsetAsync` + uncoalesced scatter pairs with single-pass coalesced fill kernels (`kernel_fill_grid3d_from_psi`, `kernel_fill_grid3d_tsuper`, `kernel_fill_grad3_grid3d`; 4-plane tiling on standard/`tsuper`, single `psi` load per 3 Cartesian directions for meta-GGA `grad3`).
+  - **A100/H100 vs. GB10 impact:** Eliminates **99.96%** of `cudaMemsetAsync` volume (`-43.86 GiB` on `si64`), cuts `192` memset launches, reduces combined memset+fill GPU time by **`-13.6%` (`309.69 → 267.70 ms`)**, cuts `T_host_gap` by **`-4.8%` (`-373 ms`)**, and lowers projected H100 wall time by **`-4.1%`** while preserving bit-identical physics (`0.00e+00 eV`).
+- **Files Changed:**
+  - `src/vespaw_gpu_backend.cu` (`GsetCacheEntry`, `free_gset_entry`, `gset_cache_get`, `gset_ensure_tsuper`, 3 coalesced fill kernels replacing 3 scatter kernels, 12 call sites with `nrl == ge->nrl` fallback guards)
+  - `doc/GPU_OPTIMIZATION.md`, `OPTIMIZATION_LOG.md`
+
+### Before vs. After Table
+
+| Metric | PR 10 (`04dbe9d`) | PR 11 (`pr11-opt-fft-grid2g-no-memset`) | Delta |
+|---|---:|---:|---:|
+| **`si64` unprofiled `si.prot` wall (GPU Auto)** | `32.90 s` (3-run pre-1866 `32.73 s`) | **`32.86 s`** (`32.77–32.92 s`; `FORCE=1`: `32.80 s`) | **`-0.1%`** |
+| **`si64` `nsys` `si.prot` wall (GPU Auto)** | `33.55 s` | **`33.38 s`** | **`-0.5%`** |
+| **`si64` `T_gpu_kern` (GEMM / FFT / Custom)** | `25.776 s` (`22.673 / 2.244 / 0.859`) | **`25.979 s`** (`22.689 / 2.244 / 1.046`) | `+0.8%` |
+| **`si64` `cudaMemsetAsync` bytes (calls, time)** | `43,876.44 MiB` (`1,460`, `227.16 ms`) | **`16.63 MiB`** (`1,268`, `0.66 ms`) | **`-99.96%` bytes / `-99.7%` time** |
+| **`si64` memset + scatter/fill GPU time** | `309.69 ms` (`227.16 + 82.53`) | **`267.70 ms`** (`0.66 + 267.04`) | **`-13.6%` (`-42.0 ms`)** |
+| **`si64` `T_host_gap` (`Wall - T_gpu_kern`)** | `7.774 s` | **`7.401 s`** | **`-4.8%` (`-373 ms`)** |
+| **`si64` GPU idle gap (`nsys` span)** | `7,319.6 ms` (`33.531 s`) | **`7,158.2 ms`** (`33.361 s`) | **`-2.2%` (`-161 ms`)** |
+| **`si64` H2D + D2H bytes (calls)** | `3,935.3 MiB` (`2,771`) | `3,935.7 MiB` (`2,772`) | `+0.01%` (one-time `d_grid2g`) |
+| **`si64` Syncs / Kernel launches** | `2,322` / `6,099` | `2,322` / `6,099` | `0%` |
+| **`si64` Projected H100 wall** | `8.615 s` | **`8.261 s`** | **`-4.1%` (`-354 ms`)** |
+| **`si216` wall / `TIMESTEP` (3 steps, GPU Auto)** | `135.23 s` / `83.43 s` | **`134.81 s`** / **`83.29 s`** | **`-0.3%` / `-0.2%`** |
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new` (`exit 0`, zero unused `kernel_scatter_*` remaining)
+- [x] `compute-sanitizer --tool memcheck` (`VESPAW_GPU_FORCE=1`): **`0 errors`** on `si8_gamma` (`tsuper`), `si_tscan` (`grad3`/`vtau` + `FORCES=T STRESS=T`), `si_hybrid` (`fock`), and `si_soc` (`ndim=2`)
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`5/5 PASS`** (`si8_gamma`, `si_soc`, `si_tscan`, `si_hybrid`, `si_forces` energy diff `1.28e-11 Ha`, force diff `4.92e-11 Ha/bohr`)
+- [x] Full non-ASE regression suite (default hybrid GPU): **`21/21 PASS`** (`21/23` total; `yaml_frontend`/`yaml_raw` require ASE)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2`): **`3/3 PASS`** (`si8_gamma`, `si_hybrid`, `si_relax`)
+- [x] CPU vs. GPU Auto vs. `VESPAW_GPU_FORCE=1` parity on `si64`: **`0.00e+00 eV`** (`-6936.63019397 eV`), gap `0.690730 eV`, `Fmax = 0.00211350 eV/A`; `si216`: **`0.00e+00 eV`** (`-21296.76614310 eV`)

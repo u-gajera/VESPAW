@@ -683,4 +683,14 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **`si216` (3 st):** Wall `138.49 s → 135.23 s` (`-2.4%`); `TIMESTEP` `85.99 s → 83.43 s` (`-3.0%`); `W:EXPECT` (`5.9 s`), `WAVES_PROJECTIONS` (`2.63 s`), and `W:HPSI` (`1.91 s`) eliminated.
   - **Verification:** `20/20` default regression cases PASS (after `si_relax` projector-refresh fix), `5/5` forced GPU (`VESPAW_GPU_FORCE=1`) PASS, `3/3` 2-rank MPI parity PASS, `0.00e+00 eV` CPU/GPU/forced-GPU parity on `si64` and `si216`.
 
+### 7.10 PR 11 (`pr11-opt-fft-grid2g-no-memset`) — Eliminate 3D FFT `cudaMemsetAsync` via Cached Inverse Grid Maps
+
+- **Changes (`src/vespaw_gpu_backend.cu`):**
+  - Extended `GsetCacheEntry` with `nrl`, host `h_idx3d`, and cached device inverse maps `d_grid2g` (standard/meta-GGA/Fock) and `d_grid2tsuper` (`TSUPER` half-sphere).
+  - Replaced all 12 `cudaMemsetAsync(d_grid3d, 0)` + uncoalesced `kernel_scatter_*` pairs across `vespaw_gpu_fft_3d_mu`, `vespaw_gpu_vpsi_serial`, `vespaw_gpu_density_serial`, `vespaw_gpu_tau_serial`, `vespaw_gpu_dav_hpsi`, and `vespaw_gpu_fock_qbatch` with single-pass coalesced fill kernels (`kernel_fill_grid3d_from_psi`, `kernel_fill_grid3d_tsuper`, `kernel_fill_grad3_grid3d`), removing the 3 old scatter kernels and adding `nrl != ge->nrl` fallback guards.
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it):** `cudaMemsetAsync` **`43,876.44 MiB (1,460, 227.16 ms) → 16.63 MiB (1,268, 0.66 ms)`** (**`-99.96%` bytes**, **`-99.7%` memset time**); combined memset + fill/scatter **`309.69 ms → 267.70 ms` (`-13.6%`)**; `T_host_gap` **`7.774 s → 7.401 s` (`-4.8%`)**; `si.prot` wall `32.90 s → 32.86 s` (3-run avg; `nsys` `33.55 s → 33.38 s`); projected H100 wall **`8.615 s → 8.261 s` (`-4.1%`)**.
+  - **`si216` (3 st):** Wall `135.23 s → 134.81 s` (`-0.3%`); `TIMESTEP` `83.43 s → 83.29 s`.
+  - **Verification:** `compute-sanitizer --tool memcheck` **`0 errors`** across `si8_gamma`, `si_tscan` (`+FORCES/STRESS`), `si_hybrid`, and `si_soc`; `5/5` `VESPAW_GPU_FORCE=1` PASS; `21/21` non-ASE default GPU regression cases PASS; `3/3` 2-rank MPI parity PASS; `0.00e+00 eV` parity on `si64` and `si216`.
+
 

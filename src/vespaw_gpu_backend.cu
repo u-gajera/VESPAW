@@ -144,8 +144,11 @@ struct GsetCacheEntry {
   int ngl_full;
   int nr1, nr2, nr3;
   int nstripelx;
+  int nrl;
   int fp0, fp1, fp2, fp3;
+  int *h_idx3d;
   int *d_idx3d;
+  int *d_grid2g;
   int has_g2;
   int g2_len;
   double *d_g2;
@@ -159,6 +162,7 @@ struct GsetCacheEntry {
   int nhalf;
   int *d_ig1;
   int *d_ig2;
+  int *d_grid2tsuper;
   unsigned long long last_used;
 };
 
@@ -606,13 +610,18 @@ static int procache_find_or_alloc(const char *gset_id, int id_len, int nat,
 }
 
 static void free_gset_entry(GsetCacheEntry &e) {
+  free(e.h_idx3d);
+  e.h_idx3d = nullptr;
   if (e.d_idx3d) { VESPAW_CUDA_CHECK(cudaFree(e.d_idx3d)); e.d_idx3d = nullptr; }
+  if (e.d_grid2g) { VESPAW_CUDA_CHECK(cudaFree(e.d_grid2g)); e.d_grid2g = nullptr; }
   if (e.d_g2) { VESPAW_CUDA_CHECK(cudaFree(e.d_g2)); e.d_g2 = nullptr; }
   if (e.d_bucket) { VESPAW_CUDA_CHECK(cudaFree(e.d_bucket)); e.d_bucket = nullptr; }
   if (e.d_gvec_soa) { VESPAW_CUDA_CHECK(cudaFree(e.d_gvec_soa)); e.d_gvec_soa = nullptr; }
   if (e.d_ig1) { VESPAW_CUDA_CHECK(cudaFree(e.d_ig1)); e.d_ig1 = nullptr; }
   if (e.d_ig2) { VESPAW_CUDA_CHECK(cudaFree(e.d_ig2)); e.d_ig2 = nullptr; }
+  if (e.d_grid2tsuper) { VESPAW_CUDA_CHECK(cudaFree(e.d_grid2tsuper)); e.d_grid2tsuper = nullptr; }
   e.valid = 0;
+  e.nrl = 0;
   e.has_g2 = 0;
   e.has_bucket = 0;
   e.has_gvec_soa = 0;
@@ -672,20 +681,30 @@ static GsetCacheEntry *gset_cache_get(int ngl_full, int nr1, int nr2, int nr3,
     free_gset_entry(ne);
   }
 
+  int nrl = nr1 * nr2 * nr3;
   int *h_idx3d = (int *)malloc((size_t)ngl_full * sizeof(int));
+  int *h_grid2g = (int *)malloc((size_t)nrl * sizeof(int));
+  for (int ir = 0; ir < nrl; ++ir) h_grid2g[ir] = -1;
   for (int ig = 0; ig < ngl_full; ++ig) {
     int s = igtostripe[ig] - 1;
     int ir1 = s % nr1;
     int istripel = s / nr1;
     int i23 = istripetoyz[istripel] - 1;
-    h_idx3d[ig] = ir1 + nr1 * i23;
+    int idx = ir1 + nr1 * i23;
+    h_idx3d[ig] = idx;
+    if (idx >= 0 && idx < nrl) {
+      h_grid2g[idx] = ig;
+    }
   }
 
   VESPAW_CUDA_CHECK(cudaMalloc(&ne.d_idx3d, (size_t)ngl_full * sizeof(int)));
+  VESPAW_CUDA_CHECK(cudaMalloc(&ne.d_grid2g, (size_t)nrl * sizeof(int)));
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(ne.d_idx3d, h_idx3d, (size_t)ngl_full * sizeof(int),
                                     cudaMemcpyHostToDevice, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(ne.d_grid2g, h_grid2g, (size_t)nrl * sizeof(int),
+                                    cudaMemcpyHostToDevice, g_stream));
   VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
-  free(h_idx3d);
+  free(h_grid2g);
 
   ne.valid = 1;
   ne.h_ig2s_ptr = igtostripe;
@@ -695,14 +714,17 @@ static GsetCacheEntry *gset_cache_get(int ngl_full, int nr1, int nr2, int nr3,
   ne.nr2 = nr2;
   ne.nr3 = nr3;
   ne.nstripelx = nstripelx;
+  ne.nrl = nrl;
   ne.fp0 = fp0;
   ne.fp1 = fp1;
   ne.fp2 = fp2;
   ne.fp3 = fp3;
+  ne.h_idx3d = h_idx3d;
   ne.has_g2 = 0;
   ne.has_bucket = 0;
   ne.has_gvec_soa = 0;
   ne.has_tsuper = 0;
+  ne.d_grid2tsuper = nullptr;
   ne.last_used = g_gset_clock;
   return &ne;
 }
@@ -781,15 +803,26 @@ static void gset_ensure_tsuper(GsetCacheEntry *e, int ngl_full, const int *minus
       ++igh;
     }
   }
+  int *h_grid2tsuper = (int *)calloc((size_t)e->nrl, sizeof(int));
+  for (int i = 0; i < nhalf; ++i) {
+    int i1 = e->h_idx3d[h_ig1[i]];
+    int i2 = e->h_idx3d[h_ig2[i]];
+    if (i1 >= 0 && i1 < e->nrl) h_grid2tsuper[i1] = i + 1;
+    if (i2 != i1 && i2 >= 0 && i2 < e->nrl) h_grid2tsuper[i2] = -(i + 1);
+  }
   VESPAW_CUDA_CHECK(cudaMalloc(&e->d_ig1, (size_t)nhalf * sizeof(int)));
   VESPAW_CUDA_CHECK(cudaMalloc(&e->d_ig2, (size_t)nhalf * sizeof(int)));
+  VESPAW_CUDA_CHECK(cudaMalloc(&e->d_grid2tsuper, (size_t)e->nrl * sizeof(int)));
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(e->d_ig1, h_ig1, (size_t)nhalf * sizeof(int),
                                     cudaMemcpyHostToDevice, g_stream));
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(e->d_ig2, h_ig2, (size_t)nhalf * sizeof(int),
                                     cudaMemcpyHostToDevice, g_stream));
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(e->d_grid2tsuper, h_grid2tsuper, (size_t)e->nrl * sizeof(int),
+                                    cudaMemcpyHostToDevice, g_stream));
   VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
   free(h_ig1);
   free(h_ig2);
+  free(h_grid2tsuper);
   e->nhalf = nhalf;
   e->has_tsuper = 1;
 }
@@ -1033,17 +1066,29 @@ __global__ void kernel_slab_unpack_scaled(int len, int nslab, int nr1l, int stri
   dst[sidx] = make_cuDoubleComplex(cuCreal(v) * scale, cuCimag(v) * scale);
 }
 
-__global__ void kernel_scatter_idx3d(int ngl, int nrl, int nfft,
-                                         const int *idx3d_map,
-                                         const cuDoubleComplex *fofg,
-                                         cuDoubleComplex *grid3d) {
-  int ig = blockIdx.x * blockDim.x + threadIdx.x;
-  int ifft = blockIdx.y;
-  if (ig >= ngl || ifft >= nfft) return;
+__global__ void kernel_fill_grid3d_from_psi(int ngl, int nrl, int nfft,
+                                            const int * __restrict__ grid2g,
+                                            const cuDoubleComplex * __restrict__ fofg,
+                                            cuDoubleComplex * __restrict__ grid3d) {
+  int ir = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ir >= nrl) return;
 
-  int idx3d = idx3d_map[ig];
-  grid3d[(size_t)idx3d + (size_t)ifft * (size_t)nrl] =
-      fofg[(size_t)ig + (size_t)ifft * (size_t)ngl];
+  int ig = grid2g[ir];
+  int ifft0 = blockIdx.y * 4;
+  int ifft1 = ifft0 + 4;
+  if (ifft1 > nfft) ifft1 = nfft;
+
+  if (ig < 0 || ig >= ngl) {
+    cuDoubleComplex zero = make_cuDoubleComplex(0.0, 0.0);
+    for (int ifft = ifft0; ifft < ifft1; ++ifft) {
+      grid3d[(size_t)ir + (size_t)ifft * (size_t)nrl] = zero;
+    }
+  } else {
+    for (int ifft = ifft0; ifft < ifft1; ++ifft) {
+      grid3d[(size_t)ir + (size_t)ifft * (size_t)nrl] =
+          fofg[(size_t)ig + (size_t)ifft * (size_t)ngl];
+    }
+  }
 }
 
 __global__ void kernel_gather_idx3d_scaled(int ngl, int nrl, int nfft,
@@ -1120,33 +1165,45 @@ __global__ void kernel_gather_idx3d_vpsi_kin(int ngl, int nrl, int nblk_fft,
                            cuCimag(vpot) * scale + kin * cuCimag(p));
 }
 
-__global__ void kernel_scatter_tsuper_mapped(int nhalf, int nglh, int nr1, int nrl,
-                                             int npairs, int nb,
-                                             const int *ig1_list, const int *ig2_list,
-                                             const int *idx3d_map,
-                                             const cuDoubleComplex *psi,
-                                             cuDoubleComplex *grid3d) {
-  int igh = blockIdx.x * blockDim.x + threadIdx.x;
-  int ipair = blockIdx.y;
-  if (igh >= nhalf || ipair >= npairs) return;
+__global__ void kernel_fill_grid3d_tsuper(int nglh, int nrl, int npairs, int nb,
+                                          const int * __restrict__ grid2tsuper,
+                                          const cuDoubleComplex * __restrict__ psi,
+                                          cuDoubleComplex * __restrict__ grid3d) {
+  int ir = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ir >= nrl) return;
 
-  int ib1 = 2 * ipair;
-  int ib2 = ib1 + 1;
-  cuDoubleComplex a = psi[(size_t)igh + (size_t)ib1 * (size_t)nglh];
-  cuDoubleComplex b = (ib2 < nb) ? psi[(size_t)igh + (size_t)ib2 * (size_t)nglh]
-                                 : make_cuDoubleComplex(0.0, 0.0);
+  int code = grid2tsuper[ir];
+  int p0 = blockIdx.y * 4;
+  int p1 = p0 + 4;
+  if (p1 > npairs) p1 = npairs;
 
-  cuDoubleComplex f1 = make_cuDoubleComplex(cuCreal(a) - cuCimag(b),
-                                            cuCimag(a) + cuCreal(b));
-  cuDoubleComplex f2 = make_cuDoubleComplex(cuCreal(a) + cuCimag(b),
-                                            -cuCimag(a) + cuCreal(b));
+  if (code == 0) {
+    cuDoubleComplex zero = make_cuDoubleComplex(0.0, 0.0);
+    for (int ipair = p0; ipair < p1; ++ipair) {
+      grid3d[(size_t)ir + (size_t)ipair * (size_t)nrl] = zero;
+    }
+    return;
+  }
 
-  int i1 = idx3d_map[ig1_list[igh]];
-  int i2 = idx3d_map[ig2_list[igh]];
-  size_t base = (size_t)ipair * (size_t)nrl;
-  grid3d[base + (size_t)i1] = f1;
-  if (i2 != i1) {
-    grid3d[base + (size_t)i2] = f2;
+  int igh = (code > 0) ? (code - 1) : (-code - 1);
+  if (igh >= nglh) {
+    cuDoubleComplex zero = make_cuDoubleComplex(0.0, 0.0);
+    for (int ipair = p0; ipair < p1; ++ipair) {
+      grid3d[(size_t)ir + (size_t)ipair * (size_t)nrl] = zero;
+    }
+    return;
+  }
+  double sgn = (code > 0) ? 1.0 : -1.0;
+
+  for (int ipair = p0; ipair < p1; ++ipair) {
+    int ib1 = 2 * ipair;
+    int ib2 = ib1 + 1;
+    cuDoubleComplex a = psi[(size_t)igh + (size_t)ib1 * (size_t)nglh];
+    cuDoubleComplex b = (ib2 < nb) ? psi[(size_t)igh + (size_t)ib2 * (size_t)nglh]
+                                   : make_cuDoubleComplex(0.0, 0.0);
+    grid3d[(size_t)ir + (size_t)ipair * (size_t)nrl] =
+        make_cuDoubleComplex(cuCreal(a) - sgn * cuCimag(b),
+                             sgn * cuCimag(a) + cuCreal(b));
   }
 }
 
@@ -1247,22 +1304,35 @@ __global__ void kernel_accum_rho_ndim2(int nrl, int nblk, int ib0,
   rho[ir + 3 * (size_t)nrl] = r3;
 }
 
-__global__ void kernel_scatter_grad3_idx3d(int ngl, int nrl, int nblk,
-                                           const int *idx3d_map,
-                                           const double *gvec_soa,
-                                           const cuDoubleComplex *psi,
-                                           cuDoubleComplex *grid3d) {
-  int ig = blockIdx.x * blockDim.x + threadIdx.x;
-  int band_dir = blockIdx.y;
-  if (ig >= ngl || band_dir >= 3 * nblk) return;
-  int k = band_dir / 3;
-  int idir = band_dir - 3 * k;
-  int idx3d = idx3d_map[ig];
-  double gd = gvec_soa[(size_t)idir * (size_t)ngl + (size_t)ig];
+__global__ void kernel_fill_grad3_grid3d(int ngl, int nrl, int nblk,
+                                         const int * __restrict__ grid2g,
+                                         const double * __restrict__ gvec_soa,
+                                         const cuDoubleComplex * __restrict__ psi,
+                                         cuDoubleComplex * __restrict__ grid3d) {
+  int ir = blockIdx.x * blockDim.x + threadIdx.x;
+  int k = blockIdx.y;
+  if (ir >= nrl || k >= nblk) return;
+
+  int ig = grid2g[ir];
+  size_t base = (size_t)ir + (size_t)(3 * k) * (size_t)nrl;
+  if (ig < 0 || ig >= ngl) {
+    cuDoubleComplex zero = make_cuDoubleComplex(0.0, 0.0);
+    grid3d[base] = zero;
+    grid3d[base + (size_t)nrl] = zero;
+    grid3d[base + 2 * (size_t)nrl] = zero;
+    return;
+  }
+
   cuDoubleComplex z = psi[(size_t)ig + (size_t)k * (size_t)ngl];
+  double zr = cuCreal(z);
+  double zi = cuCimag(z);
+  double gx = gvec_soa[(size_t)ig];
+  double gy = gvec_soa[(size_t)ngl + (size_t)ig];
+  double gz = gvec_soa[2 * (size_t)ngl + (size_t)ig];
   /* i * gd * (re + i*im) = (-gd*im) + i*(gd*re) */
-  grid3d[(size_t)idx3d + (size_t)band_dir * (size_t)nrl] =
-      make_cuDoubleComplex(-gd * cuCimag(z), gd * cuCreal(z));
+  grid3d[base] = make_cuDoubleComplex(-gx * zi, gx * zr);
+  grid3d[base + (size_t)nrl] = make_cuDoubleComplex(-gy * zi, gy * zr);
+  grid3d[base + 2 * (size_t)nrl] = make_cuDoubleComplex(-gz * zi, gz * zr);
 }
 
 __global__ void kernel_accum_tau3(int nrl, int nblk, int ib0,
@@ -2457,17 +2527,22 @@ void vespaw_gpu_fft_3d_mu(int dir_sign, int ngl, int nrl, int nr1, int nr2, int 
   void *d_g = arena_get(SLOT_X, g_bytes);
   void *d_r = arena_get(SLOT_Y, r_bytes);
   GsetCacheEntry *ge = gset_cache_get(ngl, nr1, nr2, nr3, nstripelx, igtostripe, istripetoyz);
+  if (nrl != ge->nrl) {
+    if (done_out) *done_out = 0;
+    return;
+  }
   const int *d_idx3d = ge->d_idx3d;
+  const int *d_grid2g = ge->d_grid2g;
 
   int threads = 256;
   dim3 grid_g((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nfft);
+  dim3 grid_fill((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((nfft + 3) / 4));
 
   if (dir_sign > 0) {
     /* GTOR */
     VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_g, h_fofg, g_bytes, cudaMemcpyHostToDevice, g_stream));
-    VESPAW_CUDA_CHECK(cudaMemsetAsync(d_r, 0, r_bytes, g_stream));
-    kernel_scatter_idx3d<<<grid_g, threads, 0, g_stream>>>(
-        ngl, nrl, nfft, d_idx3d, (const cuDoubleComplex *)d_g, (cuDoubleComplex *)d_r);
+    kernel_fill_grid3d_from_psi<<<grid_fill, threads, 0, g_stream>>>(
+        ngl, nrl, nfft, d_grid2g, (const cuDoubleComplex *)d_g, (cuDoubleComplex *)d_r);
     cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nfft);
     VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_r,
                                     (cufftDoubleComplex *)d_r, CUFFT_INVERSE));
@@ -2512,7 +2587,12 @@ void vespaw_gpu_vpsi_serial(int ngl, int ngl_full, int ndim, int nbh, int nrl,
   }
 
   GsetCacheEntry *ge = gset_cache_get(ngl_full, nr1, nr2, nr3, nstripelx, igtostripe, istripetoyz);
+  if (nrl != ge->nrl) {
+    if (done_out) *done_out = 0;
+    return;
+  }
   const int *d_idx3d = ge->d_idx3d;
+  const int *d_grid2g = ge->d_grid2g;
   if (tsuper) {
     gset_ensure_tsuper(ge, ngl_full, minusg);
     if (ge->nhalf != ngl) {
@@ -2547,13 +2627,10 @@ void vespaw_gpu_vpsi_serial(int ngl, int ngl_full, int ndim, int nbh, int nrl,
       cuDoubleComplex *d_hpsi_sub =
           ((cuDoubleComplex *)d_hpsi_all) + (size_t)(2 * p0) * (size_t)ngl;
 
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)np * sizeof(cuDoubleComplex),
-                                        g_stream));
       dim3 grid_half((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)np);
-      kernel_scatter_tsuper_mapped<<<grid_half, threads, 0, g_stream>>>(
-          ngl, ngl, nr1, nrl, np, nbh - 2 * p0,
-          d_ig1, d_ig2, d_idx3d, d_psi_sub, (cuDoubleComplex *)d_grid3d);
+      dim3 grid_fill_t((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((np + 3) / 4));
+      kernel_fill_grid3d_tsuper<<<grid_fill_t, threads, 0, g_stream>>>(
+          ngl, nrl, np, nbh - 2 * p0, ge->d_grid2tsuper, d_psi_sub, (cuDoubleComplex *)d_grid3d);
 
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, np);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
@@ -2586,12 +2663,10 @@ void vespaw_gpu_vpsi_serial(int ngl, int ngl_full, int ndim, int nbh, int nrl,
       cuDoubleComplex *d_hpsi_blk =
           ((cuDoubleComplex *)d_hpsi_all) + (size_t)ib0 * (size_t)ndim * (size_t)ngl;
 
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
-                                        g_stream));
       dim3 grid_g((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
-      kernel_scatter_idx3d<<<grid_g, threads, 0, g_stream>>>(
-          ngl, nrl, nblk_fft, d_idx3d, d_psi_blk, (cuDoubleComplex *)d_grid3d);
+      dim3 grid_fill((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((nblk_fft + 3) / 4));
+      kernel_fill_grid3d_from_psi<<<grid_fill, threads, 0, g_stream>>>(
+          ngl, nrl, nblk_fft, d_grid2g, d_psi_blk, (cuDoubleComplex *)d_grid3d);
 
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
@@ -2637,6 +2712,13 @@ void vespaw_gpu_density_serial(int ngl, int ngl_full, int ndim, int nbh, int nb,
     return;
   }
 
+  GsetCacheEntry *ge = gset_cache_get(ngl_full, nr1, nr2, nr3, nstripelx, igtostripe, istripetoyz);
+  if (nrl != ge->nrl) {
+    if (done_out) *done_out = 0;
+    return;
+  }
+  const int *d_grid2g = ge->d_grid2g;
+
   size_t rho_bytes = (size_t)nrl * (size_t)(ndim * ndim) * sizeof(double);
   void *d_rho = arena_get(SLOT_RHO, rho_bytes);
   VESPAW_CUDA_CHECK(cudaMemsetAsync(d_rho, 0, rho_bytes, g_stream));
@@ -2645,9 +2727,6 @@ void vespaw_gpu_density_serial(int ngl, int ngl_full, int ndim, int nbh, int nb,
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_occ, occ, (size_t)nb * sizeof(double),
                                     cudaMemcpyHostToDevice, g_stream));
 
-  GsetCacheEntry *ge = gset_cache_get(ngl_full, nr1, nr2, nr3, nstripelx, igtostripe, istripetoyz);
-  const int *d_idx3d = ge->d_idx3d;
-
   int threads = 256;
   int rho_threads = 128;
   dim3 grid_r((unsigned)block_grid_1d((size_t)nrl, rho_threads), 1);
@@ -2655,8 +2734,6 @@ void vespaw_gpu_density_serial(int ngl, int ngl_full, int ndim, int nbh, int nb,
   if (tsuper) {
     gset_ensure_tsuper(ge, ngl_full, minusg);
     int nhalf = ge->nhalf;
-    const int *d_ig1 = ge->d_ig1;
-    const int *d_ig2 = ge->d_ig2;
 
     size_t psi_bytes = (size_t)nhalf * (size_t)nb * sizeof(cuDoubleComplex);
     void *d_psi = arena_get(SLOT_X, psi_bytes);
@@ -2669,15 +2746,11 @@ void vespaw_gpu_density_serial(int ngl, int ngl_full, int ndim, int nbh, int nb,
     for (int p0 = 0; p0 < npairs; p0 += pair_blk) {
       int np = npairs - p0;
       if (np > pair_blk) np = pair_blk;
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)np * sizeof(cuDoubleComplex),
-                                        g_stream));
-      dim3 grid_half((unsigned)block_grid_1d((size_t)nhalf, threads), (unsigned)np);
+      dim3 grid_fill_t((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((np + 3) / 4));
       const cuDoubleComplex *d_psi_sub =
           ((const cuDoubleComplex *)d_psi) + (size_t)(2 * p0) * (size_t)nhalf;
-      kernel_scatter_tsuper_mapped<<<grid_half, threads, 0, g_stream>>>(
-          nhalf, nhalf, nr1, nrl, np, nb - 2 * p0,
-          d_ig1, d_ig2, d_idx3d, d_psi_sub, (cuDoubleComplex *)d_grid3d);
+      kernel_fill_grid3d_tsuper<<<grid_fill_t, threads, 0, g_stream>>>(
+          nhalf, nrl, np, nb - 2 * p0, ge->d_grid2tsuper, d_psi_sub, (cuDoubleComplex *)d_grid3d);
 
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, np);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
@@ -2711,12 +2784,9 @@ void vespaw_gpu_density_serial(int ngl, int ngl_full, int ndim, int nbh, int nb,
       const cuDoubleComplex *d_psi_blk =
           ((const cuDoubleComplex *)d_psi) + (size_t)ib0 * (size_t)ndim * (size_t)ngl;
 
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
-                                        g_stream));
-      dim3 grid_g((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
-      kernel_scatter_idx3d<<<grid_g, threads, 0, g_stream>>>(
-          ngl, nrl, nblk_fft, d_idx3d, d_psi_blk, (cuDoubleComplex *)d_grid3d);
+      dim3 grid_fill((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((nblk_fft + 3) / 4));
+      kernel_fill_grid3d_from_psi<<<grid_fill, threads, 0, g_stream>>>(
+          ngl, nrl, nblk_fft, d_grid2g, d_psi_blk, (cuDoubleComplex *)d_grid3d);
 
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
@@ -2774,7 +2844,12 @@ void vespaw_gpu_tau_serial(int mode, int ngl, int ndim, int nbh, int nb, int nrl
   void *d_grid3d = arena_get(SLOT_Y, blk_r_bytes);
 
   GsetCacheEntry *ge = gset_cache_get(ngl, nr1, nr2, nr3, nstripelx, igtostripe, istripetoyz);
+  if (nrl != ge->nrl) {
+    if (done_out) *done_out = 0;
+    return;
+  }
   const int *d_idx3d = ge->d_idx3d;
+  const int *d_grid2g = ge->d_grid2g;
   const double *d_gvec_soa = gset_ensure_gvec_soa(ge, ngl, gvec);
 
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_psi, h_psi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
@@ -2801,14 +2876,11 @@ void vespaw_gpu_tau_serial(int mode, int ngl, int ndim, int nbh, int nb, int nrl
 
       const cuDoubleComplex *d_psi_blk = ((const cuDoubleComplex *)d_psi) + (size_t)ib0 * (size_t)ngl;
       int nblk_fft = 3 * nblk;
-      dim3 grid_g3((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
+      dim3 grid_fill_g3((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)nblk);
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
 
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
-                                        g_stream));
-      kernel_scatter_grad3_idx3d<<<grid_g3, threads, 0, g_stream>>>(
-          ngl, nrl, nblk, d_idx3d, d_gvec_soa, d_psi_blk, (cuDoubleComplex *)d_grid3d);
+      kernel_fill_grad3_grid3d<<<grid_fill_g3, threads, 0, g_stream>>>(
+          ngl, nrl, nblk, d_grid2g, d_gvec_soa, d_psi_blk, (cuDoubleComplex *)d_grid3d);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
                                       (cufftDoubleComplex *)d_grid3d, CUFFT_INVERSE));
       kernel_accum_tau3<<<grid_r_tau.x, tau_threads, 0, g_stream>>>(
@@ -2820,7 +2892,7 @@ void vespaw_gpu_tau_serial(int mode, int ngl, int ndim, int nbh, int nb, int nrl
                                       cudaMemcpyDeviceToHost, g_stream));
     VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
   } else if (mode == 1) {
-    /* WAVES_TAUHPSI: fused 3-direction scatter -> FFT -> Vtau -> FFT -> div gather */
+    /* WAVES_TAUHPSI: fused 3-direction fill -> FFT -> Vtau -> FFT -> div gather */
     const double *d_vtau = pot_cache_get(g_vtau_cache, vtau, (size_t)nrl);
     void *d_htau = arena_get(SLOT_Z, psi_bytes);
     double neg_half_scale = -0.5 / (double)nrl;
@@ -2831,16 +2903,13 @@ void vespaw_gpu_tau_serial(int mode, int ngl, int ndim, int nbh, int nb, int nrl
       const cuDoubleComplex *d_psi_blk = ((const cuDoubleComplex *)d_psi) + (size_t)ib0 * (size_t)ngl;
       cuDoubleComplex *d_htau_blk = ((cuDoubleComplex *)d_htau) + (size_t)ib0 * (size_t)ngl;
       int nblk_fft = 3 * nblk;
-      dim3 grid_g3((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
+      dim3 grid_fill_g3((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)nblk);
       dim3 grid_g((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk);
       dim3 grid_r3((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)nblk_fft);
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
 
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
-                                        g_stream));
-      kernel_scatter_grad3_idx3d<<<grid_g3, threads, 0, g_stream>>>(
-          ngl, nrl, nblk, d_idx3d, d_gvec_soa, d_psi_blk, (cuDoubleComplex *)d_grid3d);
+      kernel_fill_grad3_grid3d<<<grid_fill_g3, threads, 0, g_stream>>>(
+          ngl, nrl, nblk, d_grid2g, d_gvec_soa, d_psi_blk, (cuDoubleComplex *)d_grid3d);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
                                       (cufftDoubleComplex *)d_grid3d, CUFFT_INVERSE));
       kernel_vpsi_mul_ndim1<<<grid_r3, threads, 0, g_stream>>>(
@@ -2875,14 +2944,11 @@ void vespaw_gpu_tau_serial(int mode, int ngl, int ndim, int nbh, int nb, int nrl
 
       const cuDoubleComplex *d_psi_blk = ((const cuDoubleComplex *)d_psi) + (size_t)ib0 * (size_t)ngl;
       int nblk_fft = 3 * nblk;
-      dim3 grid_g3((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
+      dim3 grid_fill_g3((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)nblk);
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
 
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
-                                        g_stream));
-      kernel_scatter_grad3_idx3d<<<grid_g3, threads, 0, g_stream>>>(
-          ngl, nrl, nblk, d_idx3d, d_gvec_soa, d_psi_blk, (cuDoubleComplex *)d_grid3d);
+      kernel_fill_grad3_grid3d<<<grid_fill_g3, threads, 0, g_stream>>>(
+          ngl, nrl, nblk, d_grid2g, d_gvec_soa, d_psi_blk, (cuDoubleComplex *)d_grid3d);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
                                       (cufftDoubleComplex *)d_grid3d, CUFFT_INVERSE));
       kernel_accum_taustress<<<(unsigned)sch, threads, 0, g_stream>>>(
@@ -3720,6 +3786,7 @@ void vespaw_gpu_dav_begin(int ngl, int ngl_full, int ndim, int nb, int npro,
   }
 
   GsetCacheEntry *ge = gset_cache_get(ngl_full, nr1, nr2, nr3, nstripelx, igtostripe, istripetoyz);
+  if (nrl != ge->nrl) return;
   if (tsuper) {
     gset_ensure_tsuper(ge, ngl_full, minusg);
     if (ge->nhalf != ngl) return;
@@ -4039,13 +4106,10 @@ void vespaw_gpu_dav_hpsi(int in_slot, int out_slot, int nact, int npro,
       if (np > pair_blk) np = pair_blk;
       const cuDoubleComplex *d_psi_sub = d_in_all + (size_t)(2 * p0) * (size_t)ngl;
       cuDoubleComplex *d_hpsi_sub = d_out_all + (size_t)(2 * p0) * (size_t)ngl;
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)np * sizeof(cuDoubleComplex),
-                                        g_stream));
       dim3 grid_half((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)np);
-      kernel_scatter_tsuper_mapped<<<grid_half, threads, 0, g_stream>>>(
-          ngl, ngl, nr1, nrl, np, nact - 2 * p0,
-          d_ig1, d_ig2, g_dav.d_idx3d, d_psi_sub, (cuDoubleComplex *)d_grid3d);
+      dim3 grid_fill_t((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((np + 3) / 4));
+      kernel_fill_grid3d_tsuper<<<grid_fill_t, threads, 0, g_stream>>>(
+          ngl, nrl, np, nact - 2 * p0, g_dav.ge->d_grid2tsuper, d_psi_sub, (cuDoubleComplex *)d_grid3d);
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, np);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
                                       (cufftDoubleComplex *)d_grid3d, CUFFT_INVERSE));
@@ -4069,12 +4133,10 @@ void vespaw_gpu_dav_hpsi(int in_slot, int out_slot, int nact, int npro,
       int nblk_fft = ndim * nblk;
       const cuDoubleComplex *d_psi_blk = d_in_all + (size_t)ib0 * (size_t)g_dav.ng;
       cuDoubleComplex *d_hpsi_blk = d_out_all + (size_t)ib0 * (size_t)g_dav.ng;
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d, 0,
-                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
-                                        g_stream));
       dim3 grid_g((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
-      kernel_scatter_idx3d<<<grid_g, threads, 0, g_stream>>>(
-          ngl, nrl, nblk_fft, g_dav.d_idx3d, d_psi_blk, (cuDoubleComplex *)d_grid3d);
+      dim3 grid_fill((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((nblk_fft + 3) / 4));
+      kernel_fill_grid3d_from_psi<<<grid_fill, threads, 0, g_stream>>>(
+          ngl, nrl, nblk_fft, g_dav.ge->d_grid2g, d_psi_blk, (cuDoubleComplex *)d_grid3d);
       cufftHandle plan = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_grid3d,
                                       (cufftDoubleComplex *)d_grid3d, CUFFT_INVERSE));
@@ -4106,16 +4168,13 @@ void vespaw_gpu_dav_hpsi(int in_slot, int out_slot, int nact, int npro,
       int nblk_fft = 3 * nblk;
       const cuDoubleComplex *d_psi_blk = d_in_all + (size_t)ib0 * (size_t)ngl;
       cuDoubleComplex *d_hpsi_blk = d_out_all + (size_t)ib0 * (size_t)ngl;
-      dim3 grid_g3((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk_fft);
+      dim3 grid_fill_g3((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)nblk);
       dim3 grid_g((unsigned)block_grid_1d((size_t)ngl, threads), (unsigned)nblk);
       dim3 grid_r3((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)nblk_fft);
       cufftHandle plan_tau = get_cached_cufft_plan(3, nr3, nr2, nr1, 1, nrl, nblk_fft);
 
-      VESPAW_CUDA_CHECK(cudaMemsetAsync(d_grid3d_tau, 0,
-                                        (size_t)nrl * (size_t)nblk_fft * sizeof(cuDoubleComplex),
-                                        g_stream));
-      kernel_scatter_grad3_idx3d<<<grid_g3, threads, 0, g_stream>>>(
-          ngl, nrl, nblk, g_dav.d_idx3d, g_dav.d_gvec_soa,
+      kernel_fill_grad3_grid3d<<<grid_fill_g3, threads, 0, g_stream>>>(
+          ngl, nrl, nblk, g_dav.ge->d_grid2g, g_dav.d_gvec_soa,
           d_psi_blk, (cuDoubleComplex *)d_grid3d_tau);
       VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan_tau, (cufftDoubleComplex *)d_grid3d_tau,
                                       (cufftDoubleComplex *)d_grid3d_tau, CUFFT_INVERSE));
@@ -4683,6 +4742,7 @@ void vespaw_gpu_fock_qbatch(int nglf, int nr1, int nr2, int nr3, int nstripelx,
   GsetCacheEntry *ge = gset_cache_get(nglf, nr1, nr2, nr3, nstripelx,
                                       igtostripe, istripetoyz);
   const int *d_idx3d = ge->d_idx3d;
+  const int *d_grid2g = ge->d_grid2g;
 
   size_t vker_bytes = (size_t)nglf * sizeof(double);
   void *d_vker = arena_get(SLOT_POT, vker_bytes);
@@ -4785,10 +4845,9 @@ void vespaw_gpu_fock_qbatch(int nglf, int nr1, int nr2, int nr3, int nstripelx,
           d_xall, xbytes, cudaMemcpyDeviceToHost, g_stream));
     }
 
-    VESPAW_CUDA_CHECK(cudaMemsetAsync(
-        d_rhor, 0, (size_t)nrl * (size_t)nfft * sizeof(cuDoubleComplex), g_stream));
-    kernel_scatter_idx3d<<<grd_g, threads, 0, g_stream>>>(
-        nglf, nrl, nfft, d_idx3d,
+    dim3 grd_fill((unsigned)block_grid_1d((size_t)nrl, threads), (unsigned)((nfft + 3) / 4));
+    kernel_fill_grid3d_from_psi<<<grd_fill, threads, 0, g_stream>>>(
+        nglf, nrl, nfft, d_grid2g,
         (const cuDoubleComplex *)d_rhog, (cuDoubleComplex *)d_rhor);
 
     VESPAW_CUFFT_CHECK(cufftExecZ2Z(plan, (cufftDoubleComplex *)d_rhor,
