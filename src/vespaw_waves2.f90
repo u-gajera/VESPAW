@@ -2111,6 +2111,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !     *******************************************P.E. BLOECHL, (1999)***
       USE WAVES_MODULE, ONLY: MAP_TYPE,GSET_TYPE
       USE MPE_MODULE
+      USE VESPAW_GPU_MODULE, ONLY: VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       TYPE(MAP_TYPE)  ,INTENT(IN) :: MAP
       TYPE(GSET_TYPE) ,INTENT(IN) :: GSET
@@ -2139,6 +2140,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
       REAL(8)                     :: NORM(NB)
       COMPLEX(8)                  :: XTWOBYTWO(2,2)
       INTEGER(4)      ,ALLOCATABLE:: SMAP(:)
+      LOGICAL(4)                  :: TCHOLOK
 !     ******************************************************************
 !
 !     ==================================================================
@@ -2175,8 +2177,10 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
       ENDDO 
       ALLOCATE(X(NB,NB))
       IF(TINV.AND.NBH.NE.NB) THEN
-!== SPEICHERZUGRIFFSFEHLER IFC10
-        CALL WAVES_ORTHO_Y_C(NB,OVERLAP,OVERLAP,OVERLAP,X,SMAP)
+        CALL WAVES_CHOLESKYORTHO_TRY(NB,OVERLAP,X,TCHOLOK)
+        IF(.NOT.TCHOLOK) THEN
+          CALL WAVES_ORTHO_Y_C(NB,OVERLAP,OVERLAP,OVERLAP,X,SMAP)
+        END IF
       ELSE
 !       == ONE WAVE FUNCTION PER SLOT (COMPLEX K-POINTS, TINV SWITCHED  ==
 !       == OFF AT GAMMA AS FOR TSCANDELOC, OR TSUPER): EXACT GRAM-     ==
@@ -2223,20 +2227,13 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
           ENDDO
         ENDDO
         DEALLOCATE(X)
-        ALLOCATE(PSIINV(NGL,NDIM,NBH))
-        PSIINV=PSI
 !       == PSI_I=PSI_I+PSI_J*X1_JI+PSIINV_J*X2_JI
-        CALL PLANEWAVE$ADDPRODUCT(' ',NGL,NDIM,NBH,PSI,NBH,PSIINV,X1)
-        CALL PLANEWAVE$ADDPRODUCT('-',NGL,NDIM,NBH,PSI,NBH,PSIINV,X2)
-        DEALLOCATE(PSIINV)
+        CALL PLANEWAVE$ADDPRODUCT_TINV(NGL,NDIM,NBH,PSI,X1,X2,.TRUE.)
         DEALLOCATE(X1)
         DEALLOCATE(X2)
       ELSE
-        ALLOCATE(PSIINV(NGL,NDIM,NB))
-        PSIINV=PSI
 !       == PSI_I=PSI_I+PSI_J*X1_JI
-        CALL PLANEWAVE$ADDPRODUCT(' ',NGL,NDIM,NB,PSI,NB,PSIINV,X)
-        DEALLOCATE(PSIINV)
+        CALL PLANEWAVE$ADDPRODUCT_TINV(NGL,NDIM,NB,PSI,X,X,.FALSE.)
         DEALLOCATE(X)
       ENDIF
       IF(GSET%TSUPER) THEN
@@ -2245,6 +2242,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
           DO I=1,NBH
             PSI(NGAMMA_GS,1,I)=CMPLX(REAL(PSI(NGAMMA_GS,1,I),KIND=8),0.D0,KIND=8)
           ENDDO
+          CALL VESPAW$GPU_PSI_INVALIDATE()
         END IF
       END IF
 ! 
@@ -2280,6 +2278,35 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
         ENDDO
         DEALLOCATE(X)
       END IF
+      RETURN
+      END
+!
+!     ..................................................................
+      SUBROUTINE WAVES_CHOLESKYORTHO_TRY(NB,OVERLAP,X,TOK)
+!     ******************************************************************
+!     **  NON-ABORTING CHOLESKY GRAM-SCHMIDT (PR 21): O=U^H*U, X=U^-1-I.
+!     **  SETS TOK=.FALSE. IF OVERLAP IS NOT SPD SO CALLER FALLS BACK. **
+!     ******************************************************************
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)  :: NB
+      COMPLEX(8),INTENT(IN)  :: OVERLAP(NB,NB)
+      COMPLEX(8),INTENT(OUT) :: X(NB,NB)
+      LOGICAL(4),INTENT(OUT) :: TOK
+      INTEGER(4)             :: I,J,INFO
+!     ******************************************************************
+      TOK=.FALSE.
+      X(:,:)=OVERLAP(:,:)
+      CALL ZPOTRF('U',NB,X,NB,INFO)
+      IF(INFO.NE.0) RETURN
+      CALL ZTRTRI('U','N',NB,X,NB,INFO)
+      IF(INFO.NE.0) RETURN
+      DO J=1,NB
+        DO I=J+1,NB
+          X(I,J)=(0.D0,0.D0)
+        ENDDO
+        X(J,J)=X(J,J)-(1.D0,0.D0)
+      ENDDO
+      TOK=.TRUE.
       RETURN
       END
 !

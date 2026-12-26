@@ -4271,6 +4271,142 @@ void vespaw_gpu_scalarproduct_minus(int ngl, int ndim,
   if (done_out) *done_out = 1;
 }
 
+__global__ void kernel_gather_minusg_conj_c8(int ngl, int ndim, int n_chunk,
+                                             const int *__restrict__ minusg,
+                                             const cuDoubleComplex *__restrict__ f_in,
+                                             cuDoubleComplex *__restrict__ f_out) {
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t ng = (size_t)ngl * (size_t)ndim;
+  size_t tot = ng * (size_t)n_chunk;
+  if (idx >= tot) return;
+  size_t ic = idx / ng;
+  size_t rem = idx - ic * ng;
+  int idim = (int)(rem / (size_t)ngl);
+  int ig = (int)(rem - (size_t)idim * (size_t)ngl);
+  int src_ig = minusg[ig] - 1;
+  if (src_ig < 0 || src_ig >= ngl) {
+    f_out[idx] = make_cuDoubleComplex(0.0, 0.0);
+    return;
+  }
+  size_t src = ((size_t)ic * (size_t)ndim + (size_t)idim) * (size_t)ngl + (size_t)src_ig;
+  f_out[idx] = cuConj(f_in[src]);
+}
+
+void vespaw_gpu_addproduct_tinv(int ngl, int ndim, int nbh,
+                                void *h_psi, const void *h_x1,
+                                const void *h_x2, const int *h_minusg,
+                                int *done_out) {
+  if (!g_gpu_enabled || ngl <= 0 || ndim <= 0 || nbh <= 0 || !h_psi || !h_x1) {
+    if (done_out) *done_out = 0;
+    return;
+  }
+  if (h_x2 && !h_minusg) {
+    if (done_out) *done_out = 0;
+    return;
+  }
+  size_t work_est = (size_t)ngl * (size_t)ndim * (size_t)nbh * (size_t)nbh;
+  if (work_est < g_min_gemm_ops) {
+    if (done_out) *done_out = 0;
+    return;
+  }
+
+  int ng = ngl * ndim;
+  size_t col_bytes = (size_t)ng * sizeof(cuDoubleComplex);
+  size_t psi_bytes = col_bytes * (size_t)nbh;
+  size_t mat_bytes = (size_t)nbh * (size_t)nbh * sizeof(cuDoubleComplex);
+  size_t mg_bytes = h_x2 ? ((size_t)ngl * sizeof(int)) : 0;
+
+  const void *d_in = psi_cache_put_host(h_psi, psi_bytes);
+  if (!d_in) {
+    void *d_tmp = arena_get(SLOT_X, psi_bytes);
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_tmp, h_psi, psi_bytes,
+                                      cudaMemcpyHostToDevice, g_stream));
+    d_in = d_tmp;
+  }
+  void *d_out = arena_get(SLOT_Y, psi_bytes);
+
+  /* Pack x1+I, optional x2, and optional minusg into a single pinned buffer
+     before issuing async H2D transfers to avoid any pinned-buffer overwrite. */
+  size_t mats_bytes = h_x2 ? (2 * mat_bytes) : mat_bytes;
+  size_t total_pin = mats_bytes + mg_bytes;
+  uint8_t *pin = (uint8_t *)pinned_get(total_pin);
+  cuDoubleComplex *h_x1p = (cuDoubleComplex *)pin;
+  memcpy(h_x1p, h_x1, mat_bytes);
+  for (int i = 0; i < nbh; ++i) {
+    cuDoubleComplex &diag = h_x1p[(size_t)i * (size_t)nbh + (size_t)i];
+    diag.x += 1.0;
+  }
+  if (h_x2) {
+    memcpy(pin + mat_bytes, h_x2, mat_bytes);
+    memcpy(pin + 2 * mat_bytes, h_minusg, mg_bytes);
+  }
+
+  uint8_t *d_mats = (uint8_t *)arena_get(SLOT_Z, mats_bytes);
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_mats, pin, mats_bytes,
+                                    cudaMemcpyHostToDevice, g_stream));
+  int *d_minusg = nullptr;
+  if (h_x2) {
+    d_minusg = (int *)arena_get(SLOT_PRO_TMP2, mg_bytes);
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_minusg, pin + 2 * mat_bytes, mg_bytes,
+                                      cudaMemcpyHostToDevice, g_stream));
+  }
+
+  const cuDoubleComplex *d_x1 = (const cuDoubleComplex *)d_mats;
+  cuDoubleComplex one = make_cuDoubleComplex(1.0, 0.0);
+  cuDoubleComplex zero = make_cuDoubleComplex(0.0, 0.0);
+
+  VESPAW_CUBLAS_CHECK(cublasZgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                  ng, nbh, nbh,
+                                  &one,
+                                  (const cuDoubleComplex *)d_in, ng,
+                                  d_x1, nbh,
+                                  &zero,
+                                  (cuDoubleComplex *)d_out, ng));
+
+  if (h_x2) {
+    const cuDoubleComplex *d_x2 = (const cuDoubleComplex *)(d_mats + mat_bytes);
+    const size_t max_tile_bytes = (size_t)64 * 1024 * 1024;
+    int tile_k = (int)(max_tile_bytes / col_bytes);
+    if (tile_k < 1) tile_k = 1;
+    if (tile_k > nbh) tile_k = nbh;
+    cuDoubleComplex *d_f2m = (cuDoubleComplex *)arena_get(SLOT_PRO_TMP1,
+                                                          col_bytes * (size_t)tile_k);
+    for (int k0 = 0; k0 < nbh; k0 += tile_k) {
+      int cur_k = nbh - k0;
+      if (cur_k > tile_k) cur_k = tile_k;
+      size_t tot = (size_t)ng * (size_t)cur_k;
+      const cuDoubleComplex *d_src = (const cuDoubleComplex *)d_in + (size_t)k0 * (size_t)ng;
+      kernel_gather_minusg_conj_c8<<<(unsigned)block_grid_1d(tot, 256), 256, 0, g_stream>>>(
+          ngl, ndim, cur_k, d_minusg, d_src, d_f2m);
+      VESPAW_CUBLAS_CHECK(cublasZgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                      ng, nbh, cur_k,
+                                      &one,
+                                      d_f2m, ng,
+                                      d_x2 + k0, nbh,
+                                      &one,
+                                      (cuDoubleComplex *)d_out, ng));
+    }
+  }
+
+  VESPAW_CUDA_CHECK(cudaMemcpyAsync(h_psi, d_out, psi_bytes,
+                                    cudaMemcpyDeviceToHost, g_stream));
+  PsiCacheEntry *ps = psi_cache_acquire(h_psi, psi_bytes);
+  if (ps) {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(ps->d_buf, d_out, psi_bytes,
+                                      cudaMemcpyDeviceToDevice, g_stream));
+  }
+  VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
+  if (ps) {
+    ps->h_ptr = h_psi;
+    ps->bytes = psi_bytes;
+    ps->hash = psi_sample_hash(h_psi, psi_bytes);
+    ps->dirty = 0;
+    ps->last_used = ++g_psi_cache_clock;
+    ps->valid = 1;
+  }
+  if (done_out) *done_out = 1;
+}
+
 void vespaw_gpu_dotdiag(int ngl, int ndim, int n,
                         const void *h_f1, const void *h_f2,
                         int tsuper, int ngamma, double gweight1,

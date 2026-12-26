@@ -536,3 +536,45 @@ Analytical **H100 projected wall time** formula:
 2. **`VOFRHO` CPU sub-timers on `si64` (`5.0 s` CPU total):** `PLANEWAVE__SUPFFT` (`1.7 s`), `PAIRP` (`0.8 s`), `XC-POTENTIAL` (`0.8 s`), `FORCE ON PS-CORE` (`0.5 s`), `GRAD-COR-POT` (`0.4 s`).
 3. **`W:SPHERE` remaining (`0.57 s` wall / `8.4 s` CPU on `si64`):** `AUGMENTATION_XC` (`DFT3`) and `AUGMENTATION_PSHARTREE`/`AEHARTREE`.
 4. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**
+
+---
+
+## PR 21 — `pr21-opt-gramschmidt-cholesky-and-gpu-tinv` (KEPT)
+- **Compare URL:** `https://github.com/u-gajera/VESPAW/compare/pr20-opt-gpu-scalarproduct-minus...pr21-opt-gramschmidt-cholesky-and-gpu-tinv?expand=1`
+- **Hypothesis (A100/H100 vs. GB10):** In `WAVES_GRAMSCHMIDT` (`src/vespaw_waves2.f90`), `TINV.AND.NBH.NE.NB` called serial scalar $O(NB^3)$ `WAVES_ORTHO_Y_C` (`1,152.9 + 1,035.3 = 2,188.2 ms` on `si216`), followed by `PSIINV=PSI` + `PLANEWAVE$ADDPRODUCT(' ',...)` + `PLANEWAVE$ADDPRODUCT('-',...)`, allocating `443 MiB` of host temporaries, running CPU `INVERTG`, and bouncing **`12 × 221.7 MiB` (`2.66 GiB`)** across PCIe during startup. Switching to Cholesky Gram-Schmidt (`ZPOTRF` + `ZTRTRI`, with automatic `WAVES_ORTHO_Y_C` fallback if not SPD) and fusing the transform into a single device-resident GPU pass (`VESPAW$GPU_ADDPRODUCT_TINV`) slashes both startup host gaps and PCIe transfer volume — critical for A100/H100 large-supercell scaling.
+- **Files Changed:**
+  - `src/vespaw_gpu_backend.h`, `src/vespaw_gpu_backend.cu`: Added `kernel_gather_minusg_conj_c8` and VRAM-bounded (`<= 64 MiB` `SLOT_PRO_TMP1` tile) `vespaw_gpu_addproduct_tinv` computing `PSI = PSI*(I+X1) + CONJG(PSI(-G))*X2` directly from `psi_cache` with a single packed pinned buffer for `X1+I`, optional `X2`, and optional `MINUSG`. Refreshes `psi_cache` via stream-ordered D2D copy.
+  - `src/vespaw_gpu.f90`: Exported `PUBLIC :: VESPAW$GPU_ADDPRODUCT_TINV`, added `C_VESPAW_GPU_ADDPRODUCT_TINV` interface and Fortran wrapper.
+  - `src/vespaw_fft.f90`: Added `PLANEWAVE$ADDPRODUCT_TINV` with GPU dispatch (`ASSOCIATED(THIS%MINUSG)`, `SIZE>=NGL` guard when `THAS_X2`) and full CPU fallback.
+  - `src/vespaw_waves2.f90`: Added non-aborting `WAVES_CHOLESKYORTHO_TRY` (falls back to `WAVES_ORTHO_Y_C` if not SPD) and routed both branches of `WAVES_GRAMSCHMIDT` through `PLANEWAVE$ADDPRODUCT_TINV` (plus `VESPAW$GPU_PSI_INVALIDATE()` if `GSET%TSUPER` modifies `NGAMMA` on host).
+
+### Before vs. After (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`, DGX Spark GB10 → H100 Projection)
+| Metric | PR 20 (`aa883f2`) | PR 21 Path B (default) | PR 21 Path A (`MIN_EIG=256`) | Delta vs. PR 20 (vs. Baseline `70a392d`) |
+|---|---|---|---|---|
+| **`si216` `H2D+D2H` (3 st)** | `6,349.79 MiB` (`3,625.26 / 2,724.54`) | **`4,133.26 MiB`** (`1,852.13 / 2,281.14`) | — | **`-2,216.53 MiB` (`-34.9%`, H2D `-48.9%`!)** |
+| **`si216` `T_host_gap` (3 st)** | `4.856 s` | **`3.517 s`** | — | **`-1.339 s` (`-27.6%`)** |
+| **`si216` `>50 ms` gaps** | `3,989.8 ms (13x)` | **`2,605.1 ms (11x)`** | — | **`-1,384.7 ms` (`-34.7%`)** |
+| **`si216` Projected H100 wall** | `8.091 s` | **`6.709 s`** | — | **`-1.382 s` (`-17.1%`)** |
+| **`si216` GB10 wall (3 st)** | `129.19 s` | **`127.94 s`** | — | **`-1.25 s` (`-10.55 s` vs. `138.49 s`)** |
+| `si216` peak RSS | `1,987,908 KB` | `1,988,712 KB` | — | `+0.8 MB` |
+| **`si64` `H2D+D2H`** | `842.69 / 772.30 MiB` | **`642.03 MiB`** (`1,050/972`) | **`571.65 MiB`** (`1,050/1,121`) | **`-23.8%` / `-26.0%` (`-89.5%` / `-90.7%` vs. `6,114.0 MiB`!)** |
+| `si64` avg wall (3 runs) | `29.113 s` | **`29.090 s`** (`[29.08, 29.10, 29.09]`) | `30.48 s` (`nsys`) | **`-0.023 s` (`-15.2%` vs. `34.30 s`)** |
+| `si64` `T_host_gap` | `3.080 / 2.790 s` | **`3.012 s`** | **`2.718 s`** | **`-2.2%` / `-2.6%` (`-62.8%` / `-66.4%` vs. `8.087 s`)** |
+| `si64` Projected H100 wall | `3.912 / 3.735 s` | **`3.840 s`** | **`3.660 s`** | **`-1.8%` / `-2.0%` (`-57.3%` / `-59.3%` vs. `9.002 s`)** |
+
+### Decision
+- **KEPT:** Massive A100/H100 and GB10 win across both `si216` and `si64`: **`-34.9%` `si216` `H2D+D2H` (`-48.9%` H2D)**, **`-27.6%` `si216` `T_host_gap`**, **`-34.7%` `si216` `>50ms` gaps**, **`-17.1%` projected H100 wall on `si216`**, **`-1.25 s` GB10 wall on `si216` (`-10.55 s` vs. baseline)**, and **`-23.8%` / `-26.0%` `si64` `H2D+D2H`** (crossing **`-90.7%`** cumulative PCIe reduction vs. baseline!).
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new`: clean exit 0
+- [x] `compute-sanitizer --tool memcheck --error-exitcode=42`: **`6/6 PASS (0 errors)`**, genuine SCF completed (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`)
+- [x] `si64` parity (Path B & Path A vs. PR 20): **`|dE| = 0.00e+00 H`, `|dgap| = 0.00e+00 eV`, `max|dF| = 0.00e+00 eV/A`**
+- [x] `si216` parity (vs. PR 20): **`|dE| = 7.35e-10 H`**, `|dgap| = 0.00e+00 eV`, `max|dF| = 0.00e+00 eV/A`
+- [x] Full default GPU regression suite (`VESPAW_USE_GPU=1`): **`21/21` non-ASE PASS** (`yaml_frontend`/`yaml_raw` skipped due to missing optional `ase`)
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`5/5 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`, `si_tscan`, `si_soc`)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2 VESPAW_GPU_FORCE=1`): **`3/3 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`)
+
+### Post-PR-21 Top Remaining A100/H100 Bottlenecks
+1. **`si216` remaining `4,133.26 MiB` H2D+D2H (`t=45.79..46.72s`, `t=126.29..127.20s`):** `WAVES$HPSI` downloads `221.7 MiB` `HPSI`, then `WAVES_OVERLAP` uploads `HPSI` right back; `DAV` finish flushes `221.7 MiB` `PSI0` in `7×32 MiB` chunks right next to `221.7 MiB` D2H/H2D bounces!
+2. **`si64` `kernel_hartree_accum_force -> z884gemm` gap (`946.6 ms` = `49.8 ms/step`):** `VOFRHO` CPU sub-timers (`PLANEWAVE__SUPFFT 1.7 s`, `PAIRP 0.8 s`, `XC-POTENTIAL 0.8 s`, `FORCE ON PS-CORE 0.5 s`, `GRAD-COR-POT 0.4 s`) + remaining `W:SPHERE` (`0.57 s` wall / `8.4 s` CPU).
+3. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**

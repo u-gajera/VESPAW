@@ -85,6 +85,10 @@ void vespaw_gpu_scalarproduct_minus(int ngl, int ndim,
                                     int n2, const void *h_f2,
                                     const int *h_minusg, double gweight1,
                                     void *h_prod, int *done_out);
+void vespaw_gpu_addproduct_tinv(int ngl, int ndim, int nbh,
+                                void *h_psi, const void *h_x1,
+                                const void *h_x2, const int *h_minusg,
+                                int *done_out);
 void vespaw_gpu_dotdiag(int ngl, int ndim, int n,
                         const void *h_f1, const void *h_f2,
                         int tsuper, int ngamma, double gweight1,

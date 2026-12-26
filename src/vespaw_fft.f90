@@ -3076,6 +3076,51 @@ END MODULE PLANEWAVE_MODULE
       RETURN
       END
 !
+!     .................................................................
+      SUBROUTINE PLANEWAVE$ADDPRODUCT_TINV(NGL,NDIM,NBH,PSI,X1,X2,THAS_X2)
+!     ******************************************************************
+!     **  PSI = PSI*(I+X1) + CONJG(PSI(-G))*X2 (WHEN THAS_X2=.TRUE.)  **
+!     **  SINGLE GPU PASS WITH ZERO PSIINV ALLOCATION (PR 21).        **
+!     ******************************************************************
+      USE PLANEWAVE_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED &
+     &                             ,VESPAW$GPU_ADDPRODUCT_TINV
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN)    :: NGL,NDIM,NBH
+      COMPLEX(8),INTENT(INOUT) :: PSI(NGL,NDIM,NBH)
+      COMPLEX(8),INTENT(IN)    :: X1(NBH,NBH)
+      COMPLEX(8),INTENT(IN)    :: X2(NBH,NBH)
+      LOGICAL(4),INTENT(IN)    :: THAS_X2
+      COMPLEX(8),ALLOCATABLE   :: PSIINV(:,:,:)
+      INTEGER(4)               :: DUM_MG(1)
+      LOGICAL(4)               :: TGPUDONE
+!     ******************************************************************
+      DUM_MG(1)=1
+      IF(VESPAW$GPU_ENABLED()) THEN
+        TGPUDONE=.FALSE.
+        IF(THAS_X2) THEN
+          IF(THIS%TINV.AND.(.NOT.THIS%TSUPER).AND.ASSOCIATED(THIS%MINUSG)) THEN
+            IF(SIZE(THIS%MINUSG).GE.NGL) THEN
+              CALL VESPAW$GPU_ADDPRODUCT_TINV(NGL,NDIM,NBH,PSI,X1,X2 &
+     &                                       ,THIS%MINUSG,.TRUE.,TGPUDONE)
+            END IF
+          END IF
+        ELSE
+          CALL VESPAW$GPU_ADDPRODUCT_TINV(NGL,NDIM,NBH,PSI,X1,X1 &
+     &                                   ,DUM_MG,.FALSE.,TGPUDONE)
+        END IF
+        IF(TGPUDONE) RETURN
+      END IF
+      ALLOCATE(PSIINV(NGL,NDIM,NBH))
+      PSIINV=PSI
+      CALL PLANEWAVE$ADDPRODUCT(' ',NGL,NDIM,NBH,PSI,NBH,PSIINV,X1)
+      IF(THAS_X2) THEN
+        CALL PLANEWAVE$ADDPRODUCT('-',NGL,NDIM,NBH,PSI,NBH,PSIINV,X2)
+      END IF
+      DEALLOCATE(PSIINV)
+      RETURN
+      END
+!
 !.......................................................................
 #TEMPLATE PLANEWAVE$DISTRIBUTE
 (<TYPEID><TYPE>)=([R8][REAL(8)])
