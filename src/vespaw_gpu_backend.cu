@@ -3472,8 +3472,22 @@ void vespaw_gpu_vpsi_serial(int ngl, int ngl_full, int ndim, int nbh, int nrl,
 
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(h_hpsi, d_hpsi_all, psi_all_bytes,
                                     cudaMemcpyDeviceToHost, g_stream));
+  PsiCacheEntry *ps_h = psi_cache_acquire(h_hpsi, psi_all_bytes);
+  if (ps_h) {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(ps_h->d_buf, d_hpsi_all, psi_all_bytes,
+                                      cudaMemcpyDeviceToDevice, g_stream));
+  }
   VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
-  psi_cache_invalidate_ptr(h_hpsi);
+  if (ps_h) {
+    ps_h->h_ptr = h_hpsi;
+    ps_h->bytes = psi_all_bytes;
+    ps_h->hash = psi_sample_hash(h_hpsi, psi_all_bytes);
+    ps_h->dirty = 0;
+    ps_h->last_used = ++g_psi_cache_clock;
+    ps_h->valid = 1;
+  } else {
+    psi_cache_invalidate_ptr(h_hpsi);
+  }
   if (done_out) *done_out = 1;
 }
 
@@ -3934,8 +3948,18 @@ void vespaw_gpu_addpro(int ngl, int ndim, int nb, int npro,
 
   int nb_eff = ndim * nb;
   size_t psi_bytes = (size_t)ngl * (size_t)nb_eff * sizeof(cuDoubleComplex);
-  void *d_psi = arena_get(SLOT_X, psi_bytes);
-  VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_psi, h_psi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
+  const void *d_psi_hit = psi_cache_lookup(h_psi, psi_bytes);
+  PsiCacheEntry *ps = psi_cache_acquire(h_psi, psi_bytes);
+  void *d_psi = nullptr;
+  if (ps) {
+    d_psi = ps->d_buf;
+    if (!d_psi_hit) {
+      VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_psi, h_psi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
+    }
+  } else {
+    d_psi = arena_get(SLOT_X, psi_bytes);
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_psi, h_psi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
+  }
 
   if (is_matrix_real_c8((const cuDoubleComplex *)h_propsi, (size_t)nb_eff * (size_t)npro)) {
     size_t propsi_r_bytes = (size_t)nb_eff * (size_t)npro * sizeof(double);
@@ -3969,7 +3993,16 @@ void vespaw_gpu_addpro(int ngl, int ndim, int nb, int npro,
 
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(h_psi, d_psi, psi_bytes, cudaMemcpyDeviceToHost, g_stream));
   VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
-  psi_cache_invalidate_ptr(h_psi);
+  if (ps) {
+    ps->h_ptr = h_psi;
+    ps->bytes = psi_bytes;
+    ps->hash = psi_sample_hash(h_psi, psi_bytes);
+    ps->dirty = 0;
+    ps->last_used = ++g_psi_cache_clock;
+    ps->valid = 1;
+  } else {
+    psi_cache_invalidate_ptr(h_psi);
+  }
   if (done_out) *done_out = 1;
 }
 
@@ -3993,9 +4026,19 @@ void vespaw_gpu_addpro_pair(int ngl, int ndim, int nb, int npro,
 
   int nb_eff = ndim * nb;
   size_t psi_bytes = (size_t)ngl * (size_t)nb_eff * sizeof(cuDoubleComplex);
+  const void *d_h_hit = psi_cache_lookup(h_hpsi, psi_bytes);
+  const void *d_o_hit = psi_cache_lookup(h_opsi, psi_bytes);
   char *d_ho = (char *)arena_get(SLOT_X, 2 * psi_bytes);
-  VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_ho, h_hpsi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
-  VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_ho + psi_bytes, h_opsi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
+  if (d_h_hit) {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_ho, d_h_hit, psi_bytes, cudaMemcpyDeviceToDevice, g_stream));
+  } else {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_ho, h_hpsi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
+  }
+  if (d_o_hit) {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_ho + psi_bytes, d_o_hit, psi_bytes, cudaMemcpyDeviceToDevice, g_stream));
+  } else {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_ho + psi_bytes, h_opsi, psi_bytes, cudaMemcpyHostToDevice, g_stream));
+  }
 
   size_t proj_elems = (size_t)nb_eff * (size_t)npro;
   int both_real = is_matrix_real_c8((const cuDoubleComplex *)h_hproj, proj_elems) &&
@@ -4038,9 +4081,37 @@ void vespaw_gpu_addpro_pair(int ngl, int ndim, int nb, int npro,
 
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(h_hpsi, d_ho, psi_bytes, cudaMemcpyDeviceToHost, g_stream));
   VESPAW_CUDA_CHECK(cudaMemcpyAsync(h_opsi, d_ho + psi_bytes, psi_bytes, cudaMemcpyDeviceToHost, g_stream));
+  PsiCacheEntry *ps_h = psi_cache_acquire(h_hpsi, psi_bytes);
+  if (ps_h) {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(ps_h->d_buf, d_ho, psi_bytes, cudaMemcpyDeviceToDevice, g_stream));
+  }
+  PsiCacheEntry *ps_o = (h_opsi != h_hpsi) ? psi_cache_acquire(h_opsi, psi_bytes) : nullptr;
+  if (ps_o) {
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(ps_o->d_buf, d_ho + psi_bytes, psi_bytes, cudaMemcpyDeviceToDevice, g_stream));
+  }
   VESPAW_CUDA_CHECK(cudaStreamSynchronize(g_stream));
-  psi_cache_invalidate_ptr(h_hpsi);
-  psi_cache_invalidate_ptr(h_opsi);
+  if (ps_h) {
+    ps_h->h_ptr = h_hpsi;
+    ps_h->bytes = psi_bytes;
+    ps_h->hash = psi_sample_hash(h_hpsi, psi_bytes);
+    ps_h->dirty = 0;
+    ps_h->last_used = ++g_psi_cache_clock;
+    ps_h->valid = 1;
+  } else {
+    psi_cache_invalidate_ptr(h_hpsi);
+  }
+  if (h_opsi != h_hpsi) {
+    if (ps_o) {
+      ps_o->h_ptr = h_opsi;
+      ps_o->bytes = psi_bytes;
+      ps_o->hash = psi_sample_hash(h_opsi, psi_bytes);
+      ps_o->dirty = 0;
+      ps_o->last_used = ++g_psi_cache_clock;
+      ps_o->valid = 1;
+    } else {
+      psi_cache_invalidate_ptr(h_opsi);
+    }
+  }
   ++g_addpro_pair_calls;
   if (done_out) *done_out = 1;
 }

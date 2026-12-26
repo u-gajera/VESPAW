@@ -578,3 +578,41 @@ Analytical **H100 projected wall time** formula:
 1. **`si216` remaining `4,133.26 MiB` H2D+D2H (`t=45.79..46.72s`, `t=126.29..127.20s`):** `WAVES$HPSI` downloads `221.7 MiB` `HPSI`, then `WAVES_OVERLAP` uploads `HPSI` right back; `DAV` finish flushes `221.7 MiB` `PSI0` in `7×32 MiB` chunks right next to `221.7 MiB` D2H/H2D bounces!
 2. **`si64` `kernel_hartree_accum_force -> z884gemm` gap (`946.6 ms` = `49.8 ms/step`):** `VOFRHO` CPU sub-timers (`PLANEWAVE__SUPFFT 1.7 s`, `PAIRP 0.8 s`, `XC-POTENTIAL 0.8 s`, `FORCE ON PS-CORE 0.5 s`, `GRAD-COR-POT 0.4 s`) + remaining `W:SPHERE` (`0.57 s` wall / `8.4 s` CPU).
 3. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**
+
+---
+
+## PR 22 — `pr22-opt-hpsi-cache-residency` (KEPT)
+- **Compare URL:** `https://github.com/u-gajera/VESPAW/compare/pr21-opt-gramschmidt-cholesky-and-gpu-tinv...pr22-opt-hpsi-cache-residency?expand=1`
+- **Hypothesis (A100/H100 vs. GB10):** On `si216` (`221.7 MiB` per wavefunction buffer), `vespaw_gpu_vpsi_kin` computed `HPSI` on GPU, copied it D2H, and called `psi_cache_invalidate_ptr(h_hpsi)`. Immediately afterward, `vespaw_gpu_addpro` uploaded `HPSI` right back H2D, modified it on GPU, copied it D2H, and invalidated it again — causing `WAVES$EXPECT` / `WAVES_OVERLAP` to upload `HPSI` a *second* time (`~886.8 MiB` wasted H2D over just 2 calls in 3-step `si216`, ~`8.9 GiB` on a 20-step SCF). Caching `d_hpsi`/`d_opsi` in `psi_cache` (`dirty=0` with host parity) across `vespaw_gpu_vpsi_kin`, `vespaw_gpu_addpro`, and `vespaw_gpu_addpro_pair` eliminates both redundant H2D uploads with zero stale-host risk.
+- **Files Changed:**
+  - `src/vespaw_gpu_backend.cu`: Updated `vespaw_gpu_vpsi_kin`, `vespaw_gpu_addpro`, and `vespaw_gpu_addpro_pair` to reuse `psi_cache_lookup`/`psi_cache_acquire` on input (replacing H2D with instant D2D or zero-copy in-place mutation) and keep `d_hpsi`/`d_opsi` cached (`dirty=0`, refreshed `hash`) after D2H sync instead of invalidating them.
+
+### Before vs. After (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`, DGX Spark GB10 → H100 Projection)
+| Metric | PR 21 (`6873afb`) | PR 22 Path B (default) | PR 22 Path A (`MIN_EIG=256`) | Delta vs. PR 21 (vs. Baseline `70a392d`) |
+|---|---|---|---|---|
+| **`si216` `H2D` (3 st)** | `1,852.13 MiB` | **`965.33 MiB`** (`239x`) | — | **`-886.80 MiB` (`-47.9%`!, `-73.4%` vs. PR 20)** |
+| **`si216` `H2D+D2H` (3 st)** | `4,133.26 MiB` | **`3,246.46 MiB`** (`239/277`) | — | **`-886.80 MiB` (`-21.5%`, `-48.9%` vs. PR 20)** |
+| `si216` `T_host_gap` / `T_H100` | `3.517 s` / `6.709 s` | **`3.471 s` / `6.647 s`** | — | `-1.3%` / `-0.9%` (`-17.8%` vs. PR 20) |
+| `si216` GB10 wall (3 st) | `127.94 s` | **`127.86 s`** | — | `-0.08 s` (`-10.63 s` vs. `138.49 s`) |
+| `si216` peak RSS | `1,988,712 KB` | `1,988,304 KB` | — | `-0.4 MB` |
+| **`si64` `H2D`** | `313.85 / 290.45 MiB` | **`233.54 MiB`** (`1,046x`) | **`210.13 MiB`** (`1,046x`) | **`-25.6%` / `-27.7%`** |
+| **`si64` `H2D+D2H`** | `642.03 / 571.65 MiB` | **`561.71 MiB`** (`1,046/972`) | **`491.33 MiB`** (`1,046/1,121`) | **`-12.5%` / `-14.1%` (`-90.8%` / `-92.0%` vs. `6,114.0 MiB`!)** |
+| `si64` `>50 ms` gaps | `1,235.4 / 1,484.8 ms` | **`1,173.2 ms (7x)`** | **`1,229.1 ms (8x)`** | `-5.0%` / **`-17.2%`** |
+| `si64` avg wall (3 runs) | `29.090 s` | **`29.080 s`** (`[29.09, 29.05, 29.10]`) | `30.46 s` (`nsys`) | `-0.010 s` (`-15.2%` vs. `34.30 s`) |
+| `si64` Projected H100 wall | `3.840 / 3.660 s` | **`3.813 s`** | **`3.654 s`** | `-0.7%` / `-0.2%` (**`-59.4%` vs. `9.002 s`**) |
+
+### Decision
+- **KEPT:** Decisively clears the A100/H100 PCIe transfer gate with exact `0.00e+00` parity: **`-47.9%` `si216` H2D**, **`-21.5%` `si216` H2D+D2H**, **`-25.6%` / `-27.7%` `si64` H2D**, and **`-12.5%` / `-14.1%` `si64` H2D+D2H** (crossing **`-92.0%`** cumulative PCIe reduction vs. baseline!).
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new`: clean exit 0
+- [x] `compute-sanitizer --tool memcheck --error-exitcode=42`: **`6/6 PASS (0 errors)`**, genuine SCF completed (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`)
+- [x] `si64` & `si216` parity (vs. PR 21): **`|dE| = 0.00e+00 H`, `|dgap| = 0.00e+00 eV`, `max|dF| = 0.00e+00 eV/A`**
+- [x] Full default GPU regression suite (`VESPAW_USE_GPU=1`): **`21/21` non-ASE PASS** (`yaml_frontend`/`yaml_raw` skipped due to missing optional `ase`)
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`5/5 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`, `si_tscan`, `si_soc`)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2 VESPAW_GPU_FORCE=1`): **`3/3 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`)
+
+### Post-PR-22 Top Remaining A100/H100 Bottlenecks
+1. **`WAVES$ETOT` `W:EXPECT` loop (`src/vespaw_waves1.f90:2494-2515`):** Whenever `.NOT. TSKIPHPSI`, calls `VESPAW$GPU_PSI_SYNC_HOST()` (flushing `221.7 MiB` `PSI0` D2H on `si216`!) and loops `IB=1..NBH` on CPU doing `WAVES_OVERLAP(1,2)` + `NBH` MPI Allreduces.
+2. **`si64` `VOFRHO` CPU sub-timers (`5.0 s` CPU total):** `PLANEWAVE__SUPFFT` (`1.7 s`), `PAIRP` (`0.8 s`), `XC-POTENTIAL` (`0.8 s`), `FORCE ON PS-CORE` (`0.5 s`), `GRAD-COR-POT` (`0.4 s`) + `W:SPHERE` (`0.57 s` wall / `8.4 s` CPU).
+3. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**
