@@ -2872,6 +2872,7 @@ END MODULE PLANEWAVE_MODULE
 !     ******************************************************************
       USE PLANEWAVE_MODULE
       USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_SCALARPRODUCT &
+     &                             ,VESPAW$GPU_SCALARPRODUCT_MINUS &
      &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE 
       CHARACTER(*),INTENT(IN)   :: ID    ! ' ','=','-'
@@ -2895,6 +2896,16 @@ END MODULE PLANEWAVE_MODULE
         IF(TGPUDONE) THEN
                           CALL TIMING$CLOCKOFF('PLANEWAVE$SCALARPRODUCT')
           RETURN
+        END IF
+      ELSE IF(ID.EQ.'-'.AND.THIS%TINV.AND.(.NOT.THIS%TSUPER) &
+     &        .AND.VESPAW$GPU_ENABLED().AND.ASSOCIATED(THIS%MINUSG)) THEN
+        IF(SIZE(THIS%MINUSG).GE.NGL) THEN
+          CALL VESPAW$GPU_SCALARPRODUCT_MINUS(NGL,NDIM,N1,F1,N2,F2 &
+     &       ,THIS%MINUSG,THIS%GWEIGHT,MAT,TGPUDONE)
+          IF(TGPUDONE) THEN
+                            CALL TIMING$CLOCKOFF('PLANEWAVE$SCALARPRODUCT')
+            RETURN
+          END IF
         END IF
       END IF
       CALL VESPAW$GPU_PSI_SYNC_HOST()

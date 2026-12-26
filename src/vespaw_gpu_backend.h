@@ -80,6 +80,11 @@ void vespaw_gpu_scalarproduct(int is_hermitian, int ngl, int ndim,
                               int n2, const void *h_f2,
                               int tsuper, int ngamma, double gweight1,
                               void *h_prod, int *done_out);
+void vespaw_gpu_scalarproduct_minus(int ngl, int ndim,
+                                    int n1, const void *h_f1,
+                                    int n2, const void *h_f2,
+                                    const int *h_minusg, double gweight1,
+                                    void *h_prod, int *done_out);
 void vespaw_gpu_dotdiag(int ngl, int ndim, int n,
                         const void *h_f1, const void *h_f2,
                         int tsuper, int ngamma, double gweight1,

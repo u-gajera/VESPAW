@@ -2609,7 +2609,6 @@ CALL TIMING$CLOCKON('W:EXPECT')
 !     ==  EVALUATE <PSI|H|PSI>                                        ==
 !     ================================================================== 
       IF(THAMILTON) THEN
-        CALL VESPAW$GPU_PSI_SYNC_HOST()
         DO IKPT=1,NKPTL
           DO ISPIN=1,NSPIN
             CALL WAVES_SELECTWV(IKPT,ISPIN)
@@ -2636,6 +2635,7 @@ CALL TIMING$CLOCKON('W:EXPECT')
 !           ====================================================================
             IF(TSTRAIGHTEN) THEN
 PRINT*,'STRAIGHTENING STATES...'
+              CALL VESPAW$GPU_PSI_SYNC_HOST()
               CALL WAVES_SYNC_PSIM()
               CALL WAVES_STRAIGHTEN(NDIM,NBH,NB,NGL,MAP%NPRO,THIS%EIGVEC &
     &                              ,THIS%PSI0,THIS%PSIM,THIS%HPSI,THIS%PROJ &
