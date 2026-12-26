@@ -737,4 +737,16 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **`si216` (3 st, Path A):** Wall `132.92 → 132.90 s`; Peak RSS **`1,975,380 → 1,960,392 KB` (`-0.8%`)**; `|dE| = 0.00e+00 H`.
   - **Verification:** `compute-sanitizer --tool memcheck` **`6/6 PASS (0 errors)`** (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`); **`7/7`** `VESPAW_GPU_FORCE=1` PASS (incl. `si_relax`); **`1/1`** 2-rank MPI `FORCE=1` `si_relax` PASS; **`21/21`** non-ASE default GPU regression cases PASS; `0.00e+00 H` parity on `si64` (Path B & Path A vs. CPU) and `si216`.
 
+### 7.15 PR 16 (`pr16-opt-gpu-psi-residency-and-ekin`) — Dirty Write-Back GPU `PSI0` Residency, Lazy `PSIM` Sync & GPU `WAVES_EKIN`
+
+- **Changes (`src/vespaw_gpu_backend.h`, `src/vespaw_gpu_backend.cu`, `src/vespaw_gpu.f90`, `src/vespaw_fft.f90`, `src/vespaw_cg.f90`, `src/vespaw_waves1.f90`, `src/vespaw_waves2.f90`):**
+  - Added dirty write-back tracking to `PsiCacheEntry` with `<= 32 MiB` chunked pinned staging flush on `vespaw_gpu_psi_sync_host()`, eviction, `vespaw_gpu_invalidate_gset()`, and shutdown (never on `vespaw_gpu_psi_cache_invalidate()`), allowing `vespaw_gpu_dav_finish_packed` to keep updated `PSI0` purely device-resident across SCF iterations.
+  - Added `kernel_waves_ekin_reduce` / `vespaw_gpu_ekin_serial` (`VESPAW$GPU_EKIN_SERIAL`) so `WAVES_EKIN` consumes device-resident `PSI0` without triggering a host flush.
+  - Deferred `WAVES$SWITCH()`'s `THIS%PSIM = THIS%PSI0` copy in `CG`/`DAV`/`RMM`/`EDFT` mode via `TPSIM_DEFERRED` + `WAVES_SYNC_PSIM()`, and completed a full `%PSI0`/`%PSIM` host-sync audit across `waves1`/`waves2`/`fft`/`cg` (incl. `WAVES_FOCKETOT`, `WAVES_SPINOROVERLAP` `NSPIN=2`, `WAVES$ETOT`, `WAVES_WRITEPSI`, `WAVES_READPSI_OLD`, `WAVES_COPYPSI`, `WAVES$TESTORTHO`, `WAVES$PROPAGATE`, and `WAVES_WAVEKINETIC`).
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it, Path B default):** Unprofiled wall **`29.92 → 29.887 s`** (`-12.9%` vs. `34.30 s` baseline); **`H2D+D2H` `1,341.4 → 842.09 MiB` (`-37.2%`, `-86.2%` vs. `6,114.0 MiB` baseline)**; **`D2H` `689.29 → 368.02 MiB` (`-46.6%`)**; `~20 MiB` D2H copies **`27x → 11x`** (all 16 intermediate SCF flushes eliminated); `T_host_gap` `3.893 → 3.870 s`; projected H100 wall **`4.732 → 4.699 s`** (`-47.8%` vs. baseline).
+  - **`si64` (19 it, Path A `VESPAW_GPU_MIN_EIG=256`, A100/H100 profile):** **`H2D+D2H` `1,271.0 → 771.71 MiB` (`-39.3%`, `-87.4%` vs. baseline)**; `T_host_gap` **`3.641 → 3.584 s`** (`-55.7%` vs. baseline); projected H100 wall **`4.594 → 4.527 s`** (`-49.7%` vs. baseline).
+  - **`si216` (3 st):** Wall `132.90 → 132.78 s`, `|dE| = 0.00e+00 H`, Peak RSS `1,981,208 KB`.
+  - **Verification:** `compute-sanitizer --tool memcheck` **`6/6 PASS (0 errors, stop=0)`** (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`); **`7/7`** `VESPAW_GPU_FORCE=1` PASS (incl. `si_relax`); **`4/4`** 2-rank MPI `FORCE=1` PASS (incl. `si_relax`); **`21/21`** non-ASE default GPU regression cases PASS; `si.rstrt` restart check PASS; `0.00e+00 H` parity on `si64` (Path B & Path A vs. CPU) and `si216`.
+
 

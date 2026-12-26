@@ -14,6 +14,7 @@
 !     **************************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       COMPLEX(8),ALLOCATABLE :: OPROJ(:,:,:)
       REAL(8)   ,ALLOCATABLE :: MARR(:)
@@ -65,6 +66,8 @@
 !     == SILENTLY UNDOING THE CG REFINEMENT (CG_STATE_BY_STATE ALREADY     ==
 !     == ENFORCES ORTHONORMALITY ITSELF VIA A DIFFERENT MECHANISM).        ==
                              CALL TRACE$PUSH('WAVES$ORTHOGONALIZE')
+      CALL WAVES_SYNC_PSIM()
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
                              CALL TIMING$CLOCKON('WAVES$ORTHOGONALIZE')
       NPRO=MAP%NPRO
       NAT=MAP%NAT
@@ -2327,7 +2330,8 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !     **                                                              **
 !     ******************************************************************
       USE WAVES_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)             :: IKPT
       INTEGER(4)             :: ISPIN
@@ -2358,18 +2362,13 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !       == CORRECT ~0 FOR THESE NON-DYNAMICAL OPTIMIZERS.                      ==
         WAVEEKIN1=0.D0
         WAVEEKIN2=0.D0
-        DO IKPT=1,NKPTL
-          DO ISPIN=1,NSPIN
-            CALL WAVES_SELECTWV(IKPT,ISPIN)
-            CALL PLANEWAVE$SELECT(GSET%ID)
-            THIS%PSIM=THIS%PSI0
-          ENDDO
-        ENDDO
+        TPSIM_DEFERRED=.TRUE.
         RETURN
       END IF   !KAESTNERCG
       CALL CELL$GETL4('MOVE',TSTRESS)
       WAVEEKIN1=0.D0
       WAVEEKIN2=0.D0
+      IF(TPSIM_DEFERRED) CALL WAVES_SYNC_PSIM()
 !      IF(TSTRESS) THEN
 !        CALL CELL$GETR8A('MAPTOCELL',9,MAPTOCELL)
 !        CELLSCALE=MAPTOCELL(1,1)*(MAPTOCELL(2,2)*MAPTOCELL(3,3)  &
@@ -2724,6 +2723,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
       USE WAVES_MODULE
       USE MPE_MODULE
       USE PERIODICTABLE_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)             :: NFIL
       REAL(8)   ,ALLOCATABLE :: VAL(:,:)
@@ -2924,6 +2924,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !           ==  CALCULATE PROJECTIONS                                  ==
 !           =============================================================
             ALLOCATE(PROJ(NDIM,NBH,NPRO))
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
             CALL WAVES_PROJECTIONS(MAP,GSET,NAT,R,NGL,NDIM,NBH,NPRO &
        &                          ,THIS%PSI0,PROJ)
             CALL MPE$COMBINE('K','+',PROJ)
@@ -3312,6 +3313,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !     ******************************************************************
       USE WAVES_MODULE
       USE RESTART_INTERFACE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)            ,INTENT(IN) :: NFIL
       INTEGER(4)            ,INTENT(IN) :: NFILO
@@ -3325,6 +3327,8 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
       CALL MPE$QUERY('MONOMER',NTASKS,THISTASK)
 !
 !     == WRITE WAVE FUNCTION FOR THE THIS TIME STEP ==================
+      CALL WAVES_SYNC_PSIM()
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
       TCHK=.TRUE.
       SEPARATOR=SEP_WAVES
       SEPARATOR%NREC=-1
@@ -3424,6 +3428,7 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !     **************************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)  ,INTENT(IN) :: NFIL 
       INTEGER(4)  ,INTENT(INOUT):: NREC
@@ -3546,6 +3551,8 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !
         ALLOCATE(PSIG(NGG,NDIM))
         IF(TKGROUP) ALLOCATE(PSI1(NGL,NDIM))
+        IF(NWAVE.GE.2) CALL WAVES_SYNC_PSIM()
+        CALL VESPAW$GPU_PSI_SYNC_HOST()
         DO IWAVE=1,NWAVE
           DO ISPIN=1,NSPIN
             DO IB=1,NBH
@@ -3611,7 +3618,8 @@ PRINT*,'A     ',(A(I,I),I=1,NB)
 !     ******************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)  ,INTENT(IN) :: NFIL 
       INTEGER(4)              :: NTASKS,THISTASK
@@ -3968,6 +3976,7 @@ END IF
                   IB1=2*IB-1
                   IB2=2*IB
                   DO IDIM=1,NDIM
+                    CALL VESPAW$GPU_PSI_SYNC_HOST()
                     PSITMP(:,1)=THIS%PSI0(:,IDIM,IB)
                     CALL PLANEWAVE$INVERTG(NGL,THIS%PSI0(:,IDIM,IB),PSITMP(:,2))
                     PSI(:,IDIM,IB1,ISPIN)= 0.5D0   *(PSITMP(:,1)+PSITMP(:,2))
@@ -3980,6 +3989,7 @@ END IF
               DO ISPIN=1,NSPIN
                 CALL WAVES_SELECTWV(IKPTL,ISPIN)
                 CALL PLANEWAVE$SELECT(GSET%ID)
+                CALL VESPAW$GPU_PSI_SYNC_HOST()
                 PSI(:,:,:,ISPIN)=THIS%PSI0(:,:,:)
               ENDDO
             END IF
@@ -4087,8 +4097,10 @@ END IF
                     ENDDO
                   ENDDO
                 ENDDO
+                CALL VESPAW$GPU_PSI_INVALIDATE()
                 IF(NWAVE.EQ.1) THEN
                   THIS%PSIM=THIS%PSI0
+                  TPSIM_DEFERRED=.FALSE.
                 END IF
               ELSE IF(IWAVE.EQ.2) THEN
                 DO IB=1,NBH
@@ -4098,6 +4110,7 @@ END IF
                     ENDDO
                   ENDDO
                 ENDDO
+                TPSIM_DEFERRED=.FALSE.
               END IF
             ENDDO
           END IF
@@ -4609,6 +4622,8 @@ LOGICAL(4):: TCHK
 !     ******************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST &
+     &                             ,VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: IKPT1
       INTEGER(4),INTENT(IN) :: IKPT2
@@ -4735,7 +4750,9 @@ LOGICAL(4):: TCHK
 !     ==================================================================
 !     == MAP DATA ONTO TEMP ARRAY                                     ==
 !     ==================================================================
+      CALL WAVES_SYNC_PSIM()
       DO IWAVE=1,2
+        CALL VESPAW$GPU_PSI_SYNC_HOST()
         DO ISPIN=1,NSPIN
           IF(TKGROUP2) THEN
 !
@@ -4820,10 +4837,12 @@ LOGICAL(4):: TCHK
               DO IB=1,NBHN
                 THIS%PSI0(:,:,IB)=PSI1(:,:,IB)
               ENDDO
+              CALL VESPAW$GPU_PSI_INVALIDATE()
             ELSE IF(IWAVE.EQ.2) THEN
               DO IB=1,NBHN
                 THIS%PSIM(:,:,IB)=PSI1(:,:,IB)
               ENDDO
+              TPSIM_DEFERRED=.FALSE.
             END IF
           END IF
         ENDDO
@@ -5013,6 +5032,7 @@ LOGICAL(4):: TCHK
 !     **  K AND L ARE 1 OR 2 AND ARE THE SPINOR PART OF THE WAVEFUNCTION *
 !     ********************************************************************
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)  :: NBH,NB,IKPT
       COMPLEX(8),INTENT(OUT) :: QMAT(2*NB*NSPIN,2*NB*NSPIN)
@@ -5028,6 +5048,7 @@ LOGICAL(4):: TCHK
         CALL ERROR$I4VAL('NSPIN',NSPIN)
         CALL ERROR$STOP('WAVES_SPINOROVERLAP')
       END IF
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
 !
 !     ==================================================================
 !     ==  NONCOLLINEAR CASE                                           ==
@@ -5353,7 +5374,8 @@ END MODULE TOTALSPIN_MODULE
 !     **************************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)  ,INTENT(IN) :: NFIL 
       INTEGER(4)              :: NTASKS,THISTASK
@@ -5614,8 +5636,10 @@ END IF
               CALL WAVES_SELECTWV(IKPTL,ISPIN)
               CALL PLANEWAVE$SELECT(GSET%ID)
               IF(IWAVE.EQ.1) THEN
+                CALL VESPAW$GPU_PSI_SYNC_HOST()
                 PSITMP(:,:,:,ISPIN)=THIS%PSI0(:,:,:)
               ELSE
+                CALL WAVES_SYNC_PSIM()
                 PSITMP(:,:,:,ISPIN)=THIS%PSIM(:,:,:)
               END IF
             ENDDO
@@ -5639,6 +5663,7 @@ END IF
               END IF
               IF(IWAVE.EQ.2.OR.NWAVE.EQ.1) THEN
                 THIS%PSIM(:,:,:)=PSITMP(:,:,:,ISPIN)
+                TPSIM_DEFERRED=.FALSE.
               END IF
             ENDDO
             DEALLOCATE(PSITMP)
@@ -5695,6 +5720,7 @@ END IF
 !     **************************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       CHARACTER(1),INTENT(IN) :: ID
       REAL(8)   ,ALLOCATABLE :: R0(:,:)      !CURRENT ATOMIC POSITIONS
@@ -5709,6 +5735,7 @@ END IF
       COMPLEX(8),ALLOCATABLE :: THISPROJ(:,:,:)
 !     **************************************************************************
                              CALL TRACE$PUSH('WAVES$TESTORTHO')
+      IF(ID.EQ.'-') CALL WAVES_SYNC_PSIM()
       NPRO=MAP%NPRO
       NAT=MAP%NAT
 !
@@ -5756,7 +5783,8 @@ END IF
 !         ======================================================================
           ALLOCATE(AUXMAT(NB,NB))
           IF(ID.EQ.'0') THEN
-            CALL WAVES_OVERLAP(.TRUE.,NGL,NDIM,NBH,NB,THIS%PSI0,THIS%PSI0,AUXMAT)
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
+      CALL WAVES_OVERLAP(.TRUE.,NGL,NDIM,NBH,NB,THIS%PSI0,THIS%PSI0,AUXMAT)
           ELSE IF(ID.EQ.'-') THEN
             CALL WAVES_OVERLAP(.TRUE.,NGL,NDIM,NBH,NB,THIS%PSIM,THIS%PSIM,AUXMAT)
           ELSE

@@ -151,6 +151,7 @@ INTEGER(4)      ,SAVE     :: NKPTL         ! #(LOCAL K-POINTS)
 INTEGER(4)      ,POINTER  :: KMAP(:)
 REAL(8)                   :: WAVEEKIN1=0.D0   ! CALCULATED IN WAVES$ETOT
 REAL(8)                   :: WAVEEKIN2=0.D0   ! CALULATED IN WAVES$ORTHOGONALIZE
+LOGICAL(4)                :: TPSIM_DEFERRED=.FALSE. ! LAZY PSIM=PSI0 SYNC FLAG
 TYPE(WVSET_TYPE),POINTER  :: THISARRAY(:,:)   ! (NKPTL,NSPIN)
 TYPE(WVSET_TYPE),POINTER  :: THIS            ! CURRENT SET OF WAVES
 TYPE(GSET_TYPE) ,POINTER  :: GSET            ! CURRENT SET OF GSET
@@ -263,6 +264,27 @@ CONTAINS
       GSET=>THIS%GSET
       RETURN
       END SUBROUTINE WAVES_SELECTWV
+!     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE WAVES_SYNC_PSIM()
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
+      IMPLICIT NONE
+      INTEGER(4) :: IKPT_S,ISPIN_S
+!     **************************************************************************
+      IF(.NOT.TPSIM_DEFERRED) RETURN
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
+      IF(ASSOCIATED(THISARRAY)) THEN
+        DO IKPT_S=1,NKPTL
+          DO ISPIN_S=1,NSPIN
+            IF(ASSOCIATED(THISARRAY(IKPT_S,ISPIN_S)%PSI0).AND. &
+     &         ASSOCIATED(THISARRAY(IKPT_S,ISPIN_S)%PSIM)) THEN
+              THISARRAY(IKPT_S,ISPIN_S)%PSIM=THISARRAY(IKPT_S,ISPIN_S)%PSI0
+            END IF
+          ENDDO
+        ENDDO
+      END IF
+      TPSIM_DEFERRED=.FALSE.
+      RETURN
+      END SUBROUTINE WAVES_SYNC_PSIM
 END MODULE WAVES_MODULE
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
@@ -409,6 +431,7 @@ END MODULE WAVES_MODULE
 !     **  WAVES$GETR8A                                                        **
 !     **************************************************************************
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN) :: ID
       INTEGER(4)  ,INTENT(IN) :: LEN
@@ -538,6 +561,7 @@ END MODULE WAVES_MODULE
         NB=THIS%NB
         NBH=THIS%NBH
         TINV=GSET%TINV
+        CALL VESPAW$GPU_PSI_SYNC_HOST()
         ALLOCATE(CWORK1(NGL))
         CWORK1(:)=(0.D0,0.D0)
         IF(TINV) THEN
@@ -705,6 +729,7 @@ END MODULE WAVES_MODULE
 !     **  WAVES$GETC8A                                                        **
 !     **************************************************************************
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       CHARACTER(*),INTENT(IN) :: ID
       INTEGER(4)  ,INTENT(IN) :: LEN
@@ -726,6 +751,7 @@ END MODULE WAVES_MODULE
 !     ==  NOTE: IB,IKPT,ISPIN MUST BE SET ON LINKEDLIST                       ==
 !     ==========================================================================
       IF(ID.EQ.'PSPSI') THEN
+        CALL VESPAW$GPU_PSI_SYNC_HOST()
         IKPT=EXTPNTR%IKPT
         IF(IKPT.EQ.0) THEN
           CALL ERROR$MSG('STATE NOT AVAILABLE ON THIS TASK')
@@ -752,6 +778,7 @@ END MODULE WAVES_MODULE
         NB=THIS%NB
         NBH=THIS%NBH
         TINV=GSET%TINV
+        CALL VESPAW$GPU_PSI_SYNC_HOST()
         ALLOCATE(CWORK1(NGL))
         CWORK1(:)=(0.D0,0.D0)
 !!$WRITE(*,*)"IB=",IB
@@ -1112,6 +1139,7 @@ END MODULE WAVES_MODULE
           CALL ERROR$STOP('WAVES$SETCH')
         END IF
         OPTIMIZERTYPE=VAL
+        IF(VAL.EQ.'MD') CALL WAVES_SYNC_PSIM()
       ELSE IF(ID.EQ.'MIXER') THEN
         IF(VAL.NE.'PULAY'.AND.VAL.NE.'ANDERSON'.AND.VAL.NE.'VARIATIONAL') THEN
           CALL ERROR$MSG('VALUE NOT RECOGNIZED')
@@ -1637,6 +1665,8 @@ END MODULE WAVES_MODULE
 !     *******************************************P.E. BLOECHL, (2000)***********
       USE MPE_MODULE
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST &
+     &                             ,VESPAW$GPU_PSI_INVALIDATE
       IMPLICIT NONE
       INTEGER(4)             :: LMRXX
       REAL(8)   ,ALLOCATABLE :: QLM(:,:)  !(LMRXX) MULTIPOLE MOMENTS
@@ -2461,6 +2491,7 @@ CALL TIMING$CLOCKON('W:EXPECT')
             EIG(1:NB,IKPT,ISPIN)=THIS%EIGVAL(1:NB)
             THIS%EXPECTVAL(1:NB)=THIS%EIGVAL(1:NB)
           ELSE
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
             DO IB=1,NBH
 !             == GSET%TINV.AND..NOT.GSET%TSUPER: THE N1=1,N2=2 CALL BELOW    ==
 !             == UNCONDITIONALLY FORCES WAVES_OVERLAP'S OWN NBH.NE.NB-GATED  ==
@@ -2578,6 +2609,7 @@ CALL TIMING$CLOCKON('W:EXPECT')
 !     ==  EVALUATE <PSI|H|PSI>                                        ==
 !     ================================================================== 
       IF(THAMILTON) THEN
+        CALL VESPAW$GPU_PSI_SYNC_HOST()
         DO IKPT=1,NKPTL
           DO ISPIN=1,NSPIN
             CALL WAVES_SELECTWV(IKPT,ISPIN)
@@ -2604,9 +2636,11 @@ CALL TIMING$CLOCKON('W:EXPECT')
 !           ====================================================================
             IF(TSTRAIGHTEN) THEN
 PRINT*,'STRAIGHTENING STATES...'
+              CALL WAVES_SYNC_PSIM()
               CALL WAVES_STRAIGHTEN(NDIM,NBH,NB,NGL,MAP%NPRO,THIS%EIGVEC &
     &                              ,THIS%PSI0,THIS%PSIM,THIS%HPSI,THIS%PROJ &
     &                              ,THIS%RLAM0)
+              CALL VESPAW$GPU_PSI_INVALIDATE()
 !THE FOLLOWING HAS LITTLE USE USE
 !!$              IF(ASSOCIATED(THIS%RLAMM))DEALLOCATE(THIS%RLAMM)
 !!$              IF(ASSOCIATED(THIS%RLAM2M))DEALLOCATE(THIS%RLAM2M)
@@ -2726,6 +2760,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
 !     **************************************************************************
       USE MPE_MODULE
       USE WAVES_MODULE, ONLY : NKPT,NKPTL,NSPIN,NDIM,THIS,GSET,MAP,WAVES_SELECTWV
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       LOGICAL(4)            :: TON
       INTEGER(4)            :: NAT,NPRO
@@ -2744,6 +2779,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       CALL FOCK$GETL4('ON',TON)
       IF(.NOT.TON) RETURN
                               CALL TRACE$PUSH('WAVES_FOCKETOT')
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
       IF(.NOT.TCHECKREAD) THEN
         CALL GET_ENVIRONMENT_VARIABLE('VESPAW_FOCK_CHECK',CENV)
         TCHECK=(TRIM(CENV).EQ.'1')
@@ -2887,7 +2923,8 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
 !     **  ACTUAL STATE, SO THE ACCEPTED ENERGIES STILL DECREASE MONOTONICALLY.**
 !     **************************************************************************
       USE MPE_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       USE WAVES_MODULE, ONLY : MIXG0SQ,MIXNHISTORY,MIXTOL,EDIFFTOL,LTSCANDELOC &
      &                        ,VTAU_W,THIS,NKPTL,NSPIN,WAVES_SELECTWV
       IMPLICIT NONE
@@ -3001,6 +3038,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
             CALL WAVES_SELECTWV(IKPT,ISPIN)
             IF(.NOT.ASSOCIATED(THIS%PSI0)) CYCLE
             IF(CSTAT.EQ.'ACCEPT'.OR.CSTAT.EQ.'START') THEN
+              CALL VESPAW$GPU_PSI_SYNC_HOST()
               IF(.NOT.ASSOCIATED(THIS%PSIBEST)) ALLOCATE(THIS%PSIBEST( &
      &             SIZE(THIS%PSI0,1),SIZE(THIS%PSI0,2),SIZE(THIS%PSI0,3)))
               THIS%PSIBEST=THIS%PSI0
@@ -3552,7 +3590,8 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
 !     ************P.E. BLOECHL, TU-CLAUSTHAL (2005)*********************
       USE WAVES_MODULE, ONLY : NKPTL,NSPIN,NDIM,MAP,GSET,THIS &
      &                        ,WAVES_SELECTWV
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)             :: IKPT,ISPIN
       INTEGER(4)             :: NGL
@@ -3576,6 +3615,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
           NGL=GSET%NGL
           NB=THIS%NB
           NBH=THIS%NBH
+          CALL VESPAW$GPU_PSI_SYNC_HOST()
           CALL WAVES_GRAMSCHMIDT(MAP,GSET,NAT,R0,NGL,NDIM,NBH,NB,THIS%PSI0)
           CALL WAVES_GRAMSCHMIDT(MAP,GSET,NAT,RM,NGL,NDIM,NBH,NB,THIS%PSIM)
           CALL VESPAW$GPU_PSI_INVALIDATE()
@@ -3708,6 +3748,10 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
 !     **    REQUIRES PLANEWAVE OBJECT TO BE SET PROPERLY              **
 !     **                                                              **
 !     *******************************************P.E. BLOECHL, (1999)***
+      USE MPE_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED &
+     &                             ,VESPAW$GPU_EKIN_SERIAL &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: NB         ! #(STATES)
       INTEGER(4),INTENT(IN) :: NBH        ! #(WAVE FUNCTIONS)
@@ -3734,6 +3778,10 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       REAL(8)   ,PARAMETER  :: DSMALL=1.D-12
       REAL(8)               :: EBUCKET
       REAL(8)               :: SVAR
+      INTEGER(4)            :: NTASKSK,THISTASKK
+      INTEGER(4),ALLOCATABLE:: MINUSG_EK(:)
+      INTEGER(4),SAVE       :: DUMMY_MG_EK(1)=0
+      LOGICAL(4)            :: TGPUDONE
 !     ******************************************************************
 !
 !     ==================================================================
@@ -3757,6 +3805,37 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
           CALL ERROR$STOP('WAVES_EKIN')
         END IF
       END IF
+!
+!     ==================================================================
+!     ==  GPU KINETIC ENERGY (NON-STRESS; REUSES DIRTY GPU PSI CACHE) ==
+!     ==================================================================
+      IF(.NOT.TSTRESS.AND.VESPAW$GPU_ENABLED()) THEN
+        CALL MPE$QUERY('K',NTASKSK,THISTASKK)
+        IF(NTASKSK.EQ.1.OR.TSUPER.OR..NOT.TINV) THEN
+          NGAMMA=0
+          IF(TSUPER) CALL PLANEWAVE$GETI4('NGAMMA',NGAMMA)
+          ALLOCATE(G2(NGL))
+          CALL PLANEWAVE$GETR8A('G2',NGL,G2)
+          IF(TINV.AND..NOT.TSUPER) THEN
+            ALLOCATE(MINUSG_EK(NGL))
+            CALL PLANEWAVE$GET_MINUSG(NGL,MINUSG_EK)
+            CALL VESPAW$GPU_EKIN_SERIAL(NGL,NDIM,NBH,NB,TSUPER,TINV &
+     &           ,NGAMMA,TBUCKET,GWEIGHT,F,G2,BUCKET,MINUSG_EK,PSI &
+     &           ,EKIN,TGPUDONE)
+            DEALLOCATE(MINUSG_EK)
+          ELSE
+            CALL VESPAW$GPU_EKIN_SERIAL(NGL,NDIM,NBH,NB,TSUPER,TINV &
+     &           ,NGAMMA,TBUCKET,GWEIGHT,F,G2,BUCKET,DUMMY_MG_EK,PSI &
+     &           ,EKIN,TGPUDONE)
+          END IF
+          DEALLOCATE(G2)
+          IF(TGPUDONE) THEN
+            STRESS(:,:)=0.D0
+            RETURN
+          END IF
+        END IF
+      END IF
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
 !
 !     ==================================================================
 !     ==  CALCULATE DMAT(G)=F(IB)*PSI^*(G,IB)*PSI(G,IB)               ==
@@ -5290,7 +5369,8 @@ RETURN
       USE WAVES_MODULE
       USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_WILL_OFFLOAD_PROJ &
      &                             ,VESPAW$GPU_PROCACHE_SELECT &
-     &                             ,VESPAW$GPU_FORCE_NONLOCAL
+     &                             ,VESPAW$GPU_FORCE_NONLOCAL &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4),INTENT(IN)  :: NAT
       INTEGER(4),INTENT(IN)  :: LMNXX
@@ -5376,6 +5456,7 @@ RETURN
             ALLOCATE(HPSIF(NGL,NDIM,NBH))
             HPJF(:,:,:)=(0.D0,0.D0)
             HPSIF(:,:,:)=(0.D0,0.D0)
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
             CALL FOCK$APPLY(GSET%ID,ISPIN,NGL,NDIM,NBH,MAP%NPRO,THIS%PSI0 &
      &                     ,THIS%PROJ,HPSIF,HPJF)
             DEALLOCATE(HPSIF)
@@ -5483,6 +5564,7 @@ RETURN
               DEALLOCATE(DEDPROJ1_ALL,PRO_TO_ATOM,FORCE_K)
             END IF
           END IF
+          CALL VESPAW$GPU_PSI_SYNC_HOST()
           IPRO=1
           DO IAT=1,NAT
             ISP=MAP%ISP(IAT)
@@ -5624,6 +5706,7 @@ RETURN
       USE WAVES_MODULE, ONLY : OPTIMIZERTYPE
       USE WAVES_MODULE, ONLY : NDIMD,NDIM,NKPTL,NSPIN,MAP,GSET,THIS &
      &                        ,WAVES_SELECTWV,VTAU_W
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4),INTENT(IN) :: NRL
       INTEGER(4),INTENT(IN) :: NDIMD_
@@ -5726,8 +5809,11 @@ CALL TIMING$CLOCKOFF('W:HPSI.HPROJ')
 !         ==============================================================
 !         ==  PLANE-WAVE PAW FOCK EXCHANGE ==================================
           CALL FOCK$GETL4('ON',TFOCK)
-          IF(TFOCK) CALL FOCK$APPLY(GSET%ID,ISPIN,NGL,NDIM,NBH,MAP%NPRO &
+          IF(TFOCK) THEN
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
+            CALL FOCK$APPLY(GSET%ID,ISPIN,NGL,NDIM,NBH,MAP%NPRO &
      &                  ,THIS%PSI0,THIS%PROJ,THIS%HPSI,HPROJ)
+          END IF
 CALL TIMING$CLOCKON('W:HPSI.ADDPROJ')
           CALL WAVES_ADDPRO(MAP,GSET,NAT,R,NGL,NDIM,NBH,MAP%NPRO &
      &                     ,THIS%HPSI,HPROJ)
@@ -6416,6 +6502,10 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       REAL(8)   ,PARAMETER  :: DSMALL=1.D-12
       REAL(8)               :: EBUCKET
       REAL(8)               :: SVAR
+      INTEGER(4)            :: NTASKSK,THISTASKK
+      INTEGER(4),ALLOCATABLE:: MINUSG_EK(:)
+      INTEGER(4),SAVE       :: DUMMY_MG_EK(1)=0
+      LOGICAL(4)            :: TGPUDONE
 !     ******************************************************************
       CALL ERROR$MSG('ROUTINE MARKED FOR DELETION. CONTAINS ERRORS!')
       CALL ERROR$STOP('WAVES_EKIN_OLD')
@@ -7144,7 +7234,8 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       USE WAVES_MODULE, ONLY : MAP_TYPE,GSET_TYPE,PROCACHEPRO
       USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_ENABLED,VESPAW$GPU_PROJECTIONS &
      &                             ,VESPAW$GPU_WILL_OFFLOAD_PROJ &
-     &                             ,VESPAW$GPU_PROCACHE_SELECT
+     &                             ,VESPAW$GPU_PROCACHE_SELECT &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       TYPE(MAP_TYPE) ,INTENT(IN) :: MAP
       TYPE(GSET_TYPE),INTENT(IN) :: GSET
@@ -7215,6 +7306,7 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
           RETURN
         END IF
       END IF
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
       ALLOCATE(PROPSI1(NPRO,NDIM*NB))
       CALL PLANEWAVE$SCALARPRODUCT(' ',NGL,1,NPRO,PROCACHEPRO,NDIM*NB,PSI,PROPSI1)
       DO IB=1,NB
@@ -7713,6 +7805,7 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     **                                                              **
 !     ******************************************************************
       USE WAVES_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)            :: IKPT,ISPIN,IG,IDIM,IB
       INTEGER(4)            :: NGL
@@ -7729,6 +7822,8 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       IF(OPTIMIZERTYPE.EQ.'CG'.OR.OPTIMIZERTYPE.EQ.'DAV'.OR.OPTIMIZERTYPE.EQ.'RMM' &
      &   .OR.OPTIMIZERTYPE.EQ.'EDFT') RETURN !KAESTNERCG
                               CALL TRACE$PUSH('WAVES$PROPAGATE')
+      CALL WAVES_SYNC_PSIM()
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
 !
 !     ==================================================================
 !     ==  STOP WAVE FUNCTIONS                                         ==
@@ -7954,6 +8049,7 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     ******************************************************************
       USE WAVES_MODULE
       USE MPE_MODULE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       REAL(8)   ,INTENT(OUT):: EKIN
       INTEGER(4)            :: IKPT,ISPIN,IG,IDIM,IB
@@ -7979,6 +8075,8 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     ==================================================================
       CALL CELL$GETR8A('T0',9,RBAS)
       CALL GBASS(RBAS,GBAS,CELLVOL)
+      CALL WAVES_SYNC_PSIM()
+      CALL VESPAW$GPU_PSI_SYNC_HOST()
 !
 !     ==================================================================
 !     == COLLECT OCCUPATIONS                                          ==

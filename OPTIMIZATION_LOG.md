@@ -302,3 +302,53 @@ Analytical **H100 projected wall time** formula:
 2. **`H2D+D2H` `51x 20.08 MiB` (`1,024 MiB`, `D2H 129.65 ms` pageable!)**: Keep `PSI0` GPU-resident across `DAV -> WAVES_DENSITY -> WAVES$FORCE` and stage remaining D2H copies through pinned host memory.
 3. **`kernel_symmetrize_tinv_pair_inplace` (`323x / 227.0 ms` on `si64`):** Memory-bandwidth bound on GB10 due to indirect `ig1`/`ig2` gathers; check whether `G/-G` symmetrization can be fused into `cublas`/precond or skipped when `d_minusg` inputs are already symmetric.
 4. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**
+
+---
+
+## PR 16 — KEPT & PUSHED — `pr16-opt-gpu-psi-residency-and-ekin`
+- **Compare URL:** `https://github.com/u-gajera/VESPAW/compare/pr15-opt-gpu-dav-subspace-pipeline...pr16-opt-gpu-psi-residency-and-ekin?expand=1`
+- **Bottleneck & Hypothesis (A100/H100-first):**
+  - After PR 15, `si64` still performed `51x 20.08 MiB` (`~1,024 MiB`) of pageable `PSI0` H2D/D2H transfers per run across `DAV -> WAVES_EKIN -> WAVES_DENSITY -> WAVES$FORCE -> WAVES$SWITCH -> next DAV`.
+  - Two root causes drove those transfers: (1) `vespaw_gpu_dav_finish_packed` eagerly copied `PSI0` back to host on every SCF step, and `WAVES_EKIN` ran on CPU; (2) `WAVES$SWITCH()` unconditionally copied `THIS%PSIM = THIS%PSI0` on every SCF step in `CG`/`DAV`/`RMM`/`EDFT` mode even though `PSIM` is never read during the SCF loop.
+  - **Fix:** Added dirty write-back tracking (`dirty` flag, `<= 32 MiB` chunked pinned staging flush on `vespaw_gpu_psi_sync_host()`, eviction, `vespaw_gpu_invalidate_gset()`, and shutdown; never on `vespaw_gpu_psi_cache_invalidate()`), GPU `kernel_waves_ekin_reduce` / `vespaw_gpu_ekin_serial`, lazy `PSIM` sync (`TPSIM_DEFERRED` + `WAVES_SYNC_PSIM()`), and exhaustive `%PSI0`/`%PSIM` host-sync guards (incl. `WAVES_FOCKETOT`, `WAVES_SPINOROVERLAP` `NSPIN=2`, `WAVES$ETOT`, `WAVES_WRITEPSI`, `WAVES_READPSI_OLD`, `WAVES_COPYPSI`, `WAVES$TESTORTHO`, and `WAVES$PROPAGATE`).
+- **Files Changed:**
+  - `src/vespaw_gpu_backend.h`, `src/vespaw_gpu_backend.cu` (dirty write-back `PsiCacheEntry`, `vespaw_gpu_psi_sync_host`, `vespaw_gpu_ekin_serial`, `kernel_waves_ekin_reduce`, `dav_finish_packed` zero-D2H fast path)
+  - `src/vespaw_gpu.f90` (`VESPAW$GPU_PSI_SYNC_HOST`, `VESPAW$GPU_EKIN_SERIAL`)
+  - `src/vespaw_fft.f90`, `src/vespaw_cg.f90` (CPU fallback sync guards)
+  - `src/vespaw_waves1.f90`, `src/vespaw_waves2.f90` (`VESPAW$GPU_EKIN_SERIAL`, `TPSIM_DEFERRED`, `WAVES_SYNC_PSIM()`, audited `%PSI0`/`%PSIM` guards)
+  - `doc/GPU_OPTIMIZATION.md`, `OPTIMIZATION_LOG.md`
+
+### Before vs. After Table
+
+| Metric | PR 15 Path B (`484c18b`) | PR 16 Path B (default) | PR 16 Path A (`MIN_EIG=256`) | Delta vs. PR 15 (vs. Baseline `70a392d`) |
+|---|---:|---:|---:|---:|
+| **`si64` unprofiled `si.prot` wall (3-run avg)** | `29.92 s` | **`29.887 s`** (`29.87–29.91`) | `—` | `-0.1%` (**`-12.9%`** vs. `34.30 s`) |
+| **`si64` `nsys` `si.prot` wall** | `30.34 s` | **`30.32 s`** | **`31.32 s`** | `-0.1%` (`-13.1%` vs. `34.88 s`) |
+| **`si64` `T_host_gap` (`Wall - T_gpu_kern`)** | `3.893 s` (A: `3.641 s`) | **`3.870 s`** | **`3.584 s`** | `-0.6%` / `-1.6%` (**`-52.1%` / `-55.7%`**) |
+| **`si64` `H2D` bytes (calls)** | `652.12 MiB` | **`474.07 MiB`** (`1,111x`) | **`450.67 MiB`** (`1,111x`) | **`-27.3%`** |
+| **`si64` `D2H` bytes (calls)** | `689.29 MiB` | **`368.02 MiB`** (`970x`) | **`321.04 MiB`** (`1,119x`) | **`-46.6%`** |
+| **`si64` `H2D + D2H` bytes (total)** | `1,341.4 MiB` (A: `1,271.0`) | **`842.09 MiB`** | **`771.71 MiB`** | **`-37.2%` / `-39.3%`** (**`-86.2%` / `-87.4%`**) |
+| **`si64` `~20 MiB` D2H copies** | `27x` | **`11x`** (only final step!) | **`11x`** | **`-59.3%` (`16` SCF flushes gone)** |
+| **`si64` Projected H100 wall** | `4.732 s` (A: `4.594 s`) | **`4.699 s`** | **`4.527 s`** | `-0.7%` / `-1.5%` (**`-47.8%` / `-49.7%`**) |
+| **`si64` `1–50 ms` / `>50 ms` gaps** | `1,181.2 / 2,449.4 ms` | `1,174.4 / 2,439.7 ms` | **`762.7`** / `2,449.4 ms` | `-0.6%` / `-3.6%` |
+| **`si216` wall / `TIMESTEP` (3 steps)** | `132.90 s` / `—` | **`132.78 s` / `81.87 s`** | `—` | `-0.1%` (`|dE|=0.00e+00 H`) |
+| **`si216` Peak RSS** | `1,960,392 KB` | `1,981,208 KB` | `—` | `+1.1%` (`-18.5%` vs. PR 12) |
+
+### Dual Gate Evaluation
+- **KEPT:** Decisively clears the A100/H100 PCIe proxy gate: **`-37.2%` (Path B) / `-39.3%` (Path A)** total `H2D+D2H` transfer volume (**`-86.2%` / `-87.4%`** vs. baseline `6,114.0 MiB`!), **`-46.6%`** `D2H` volume, **`16/17`** per-step `PSI0` flushes eliminated (`~20 MiB` D2H `27x → 11x`), and `-0.1%` GB10 wall time with zero regression.
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new` (`exit 0`)
+- [x] `si64` parity (CPU vs. Path B vs. Path A `MIN_EIG=256`): **`|dE| = 0.00e+00 H`, `|dgap| = 0.00e+00 eV`, `max|dF| = 0.00e+00 eV/A`**
+- [x] `si64` restart check (`si.rstrt` → `START=F`): **PASS** (`E = -6936.63019154 eV`, confirming `WAVES_SYNC_PSIM()` flushes `PSI0` & `PSIM`)
+- [x] `si216` parity (3 st): **`|dE| = 0.00e+00 H`** (`E = -21296.76614310 eV`)
+- [x] `compute-sanitizer --tool memcheck`: **`6/6 PASS (0 errors, stop=0)`** (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`)
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`7/7 PASS`** (`si8_gamma`, `si_pbe`, `si_forces`, `si_tscan`, `si_soc`, `si_hybrid`, `si_relax`)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2 VESPAW_GPU_FORCE=1`): **`4/4 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`, `si_relax`)
+- [x] Full default GPU regression suite (`VESPAW_USE_GPU=1`): **`21/21` non-ASE PASS** (15/15 + 6/6)
+
+### Post-PR-16 Top Remaining A100/H100 Bottlenecks (`si64`, `T_host_gap = 3.870 s` / `3.584 s`, `T_H100 = 4.699 s` / `4.527 s`)
+1. **`W:SPHERE` (`0.93 s` wall / `10.2 s` CPU on `si64`, ~20% of projected H100 wall):** Two `!$omp critical(vespaw_setup)` locks + per-atom `SETUP$*` fetches/allocations inside `AUGMENTATION$SPHERE`, plus `AUGMENTATION_ADD` critical section and `AUGMENTATION_XC` inner loops.
+2. **`W:FORCE` (`0.72 s` wall on `si64`, `2.30 s` wall on 3-step `si216`):** Inspect `WAVES_DEDPROJ`, `kernel_force_pro_reduce`, and projector/density transfers.
+3. **`VOFRHO` CPU sub-timers on `si64` (`5.0 s` CPU total):** `PAIRP` (`0.8 s`), `XC-POTENTIAL` (`0.8 s`), `FORCE ON PS-CORE` (`0.5 s`), `GRAD-COR-POT` (`0.4 s`), `PLANEWAVE__SUPFFT` (`1.7 s`).
+4. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**

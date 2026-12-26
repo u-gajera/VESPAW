@@ -185,6 +185,17 @@ void vespaw_gpu_dav_subspace_step(int nact, int nlock, int lb_1based,
                                   int update_h, double dcancel, double ecanon,
                                   double *h_epsact, int *done_out);
 
+/* Flush any dirty GPU-resident PSI0 cache slots back to host memory. */
+void vespaw_gpu_psi_sync_host(void);
+
+/* GPU kinetic-energy reduction reusing g_psi_cache (non-stress path). */
+void vespaw_gpu_ekin_serial(int ngl, int ndim, int nbh, int nb,
+                            int tsuper, int tinv, int ngamma, int tbucket,
+                            double gweight, const double *h_f,
+                            const double *h_g2, const double *h_bucket,
+                            const int *h_minusg, const void *h_psi,
+                            double *ekin_out, int *done_out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -43,7 +43,8 @@ END MODULE CG_INTERFACE_MODULE
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
       USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
-     &                             ,VESPAW$GPU_PSI_INVALIDATE
+     &                             ,VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)   , INTENT(IN)   :: NRL_
       INTEGER(4)   , INTENT(IN)   :: NDIMD_
@@ -130,6 +131,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
 !           == G/-G RECONSTRUCTION NEEDED) BEFORE HANDING BACK TO WAVES$ETOT==
             ALLOCATE(PSIU(NGL,NDIM,NB))
             ALLOCATE(PROJU(NDIM,NB,NPRO))
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
             TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
                PSIU=THIS%PSI0
@@ -509,7 +511,8 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
       USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
-     &                             ,VESPAW$GPU_PSI_INVALIDATE
+     &                             ,VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)   , INTENT(IN)   :: NRL_
       INTEGER(4)   , INTENT(IN)   :: NDIMD_
@@ -773,6 +776,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
                 END DO
               END IF
             ELSE
+              CALL VESPAW$GPU_PSI_SYNC_HOST()
               ALLOCATE(PSIU(NGL,NDIM,NB))
               IF(NB.EQ.NBH) THEN
                 PSIU=THIS%PSI0
@@ -803,6 +807,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
               CALL DAVIDSON_BLOCK_SWEEP(NGL,NB,NBH,NDIM,NPRO,CONV,NSWEEPX &
      &            ,G2,R0,THIS%EIGVAL,THIS%PSI0,PROJU,FWEIGHT,TCONV)
             ELSE
+              CALL VESPAW$GPU_PSI_SYNC_HOST()
               ALLOCATE(PSIU(NGL,NDIM,NB))
               IF(NB.EQ.NBH) THEN
                 PSIU=THIS%PSI0
@@ -1017,7 +1022,8 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
       USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
-     &                             ,VESPAW$GPU_PSI_INVALIDATE
+     &                             ,VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)                :: NTASKSEDFT,THISTASKEDFT
       INTEGER(4)   , INTENT(IN)      :: NRL_
@@ -1294,6 +1300,7 @@ IF(TDEBUG) WRITE(*,"('CG-MIXER: POT   :',3F10.7)") V(1:3,1)
             CALL ATOMLIST$GETR8A('R(0)',0,3*NAT,R0)
             ALLOCATE(PSIU(NGL,NDIM,NB))
             ALLOCATE(PROJU(NDIM,NB,NPRO))
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
             TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
                PSIU=THIS%PSI0
@@ -1543,7 +1550,8 @@ END MODULE EDFTVAR_MODULE
       USE WAVES_MODULE
       USE EDFTVAR_MODULE
       USE MPE_MODULE
-      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE
+      USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)                :: NTASKSEDFT,THISTASKEDFT
       INTEGER(4)   , INTENT(IN)   :: NRL_
@@ -1698,6 +1706,7 @@ END MODULE EDFTVAR_MODULE
             ALLOCATE(SMAT(NB,NB))
             ALLOCATE(UMAT(NB,NB))
             ALLOCATE(EVAL(NB))
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
             TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
               PSIU=THIS%PSI0
@@ -3078,7 +3087,8 @@ END MODULE EDFTVAR_MODULE
       USE CG_INTERFACE_MODULE
       USE WAVES_MODULE
       USE VESPAW_GPU_MODULE, ONLY : VESPAW$GPU_SET_REAL_WF &
-     &                             ,VESPAW$GPU_PSI_INVALIDATE
+     &                             ,VESPAW$GPU_PSI_INVALIDATE &
+     &                             ,VESPAW$GPU_PSI_SYNC_HOST
       IMPLICIT NONE
       INTEGER(4)   , INTENT(IN)   :: NRL_
       INTEGER(4)   , INTENT(IN)   :: NDIMD_
@@ -3129,6 +3139,7 @@ END MODULE EDFTVAR_MODULE
 !           == ARRAYS, REPACK BEFORE RETURNING.                            ==
             ALLOCATE(PSIU(NGL,NDIM,NB))
             ALLOCATE(PROJU(NDIM,NB,NPRO))
+            CALL VESPAW$GPU_PSI_SYNC_HOST()
             TREALSUB=(NB.NE.NBH).OR.GSET%TSUPER
             IF(NB.EQ.NBH) THEN
                PSIU=THIS%PSI0
