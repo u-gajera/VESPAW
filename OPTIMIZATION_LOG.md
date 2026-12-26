@@ -401,3 +401,50 @@ Analytical **H100 projected wall time** formula:
 2. **`W:SPHERE` remaining (`0.58 s` wall / `7.2 s` CPU on `si64`):** `AUGMENTATION_XC` (`DFT3`) and `AUGMENTATION_PSHARTREE`/`AEHARTREE` radial solves.
 3. **`VOFRHO` CPU sub-timers on `si64` (`5.0 s` CPU total):** `PAIRP` (`0.9 s`), `XC-POTENTIAL` (`0.8 s`), `FORCE ON PS-CORE` (`0.5 s`), `GRAD-COR-POT` (`0.4 s`), `PLANEWAVE__SUPFFT` (`1.7 s`).
 4. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**
+
+
+---
+
+## PR 18 — KEPT & PUSHED — `pr18-opt-force-dedproj-and-cache`
+- **Compare URL:** `https://github.com/u-gajera/VESPAW/compare/pr17-opt-sphere-setup-cache...pr18-opt-force-dedproj-and-cache?expand=1`
+- **Bottleneck & Hypothesis (A100/H100-first):**
+  - After PR 17, `W:FORCE` was the single largest non-Davidson `.prot` sub-timer on both `si64` (`0.71 s` wall) and 3-step `si216` (`2.27 s` wall, `0.5 s` CPU).
+  - Two bottlenecks drove it: (1) `WAVES_DEDPROJ` (`src/vespaw_waves1.f90`) allocated `LAMBDA(NB,NB)` `NAT` times (`770 MB/step` on `si216`) and called `WAVES_ADDOPROJ` ($O(NAT \cdot NB^2 \cdot LMNX)$) even though `THIS%RLAM0` is strictly diagonal (`DIAG(EIGVAL)`) for `CG`/`DAV`/`RMM`/`EDFT`; (2) `vespaw_gpu_force_nonlocal` (`src/vespaw_gpu_backend.cu`) stalled on `g_dav_h2d_ev` and packed `h_dedproj` inside every tile loop, introducing `~1.0–1.2 ms × 4` pure GPU idle bubbles per SCF step on `si64`.
+  - **Fix:** Added an exact $O(NAT \cdot NB \cdot LMNX)$ diagonal-`EPS` fast path in `WAVES_DEDPROJ` (skipping `LAMBDA(NB,NB)` allocation and `WAVES_ADDOPROJ`, with full fallback when off-diagonals are nonzero) and replaced per-tile pinned pack/sync inside `vespaw_gpu_force_nonlocal` with a single contiguous pinned H2D upload of `h_dedproj` before the tile loop.
+- **Files Changed:**
+  - `src/vespaw_waves1.f90` (`WAVES_DEDPROJ` diagonal-`EPS` fast path)
+  - `src/vespaw_gpu_backend.cu` (`vespaw_gpu_force_nonlocal` single contiguous pinned upload, zero per-tile sync stalls)
+  - `doc/GPU_OPTIMIZATION.md`, `OPTIMIZATION_LOG.md`
+
+### Before vs. After Table
+
+| Metric | PR 17 Path B (`d75f6e5`) | PR 18 Path B (default) | PR 18 Path A (`MIN_EIG=256`) | Delta vs. PR 17 (vs. Baseline `70a392d`) |
+|---|---:|---:|---:|---:|
+| **`si64` `W:FORCE` wall / CPU** | `0.71 s` / `0.1 s` | **`0.54 s` / `0.0 s`** | `—` | **`-23.9%` wall (`-100%` CPU)** |
+| **`si216` `W:FORCE` wall / CPU (3 st)** | `2.27 s` / `0.5 s` | **`1.77 s` / `0.0 s`** | `—` | **`-22.0%` wall (`-100%` CPU)** |
+| **`si216` total wall (3 st)** | `132.62 s` | **`131.99 s`** | `—` | **`-0.5%` (`-0.63 s`)** |
+| **`si64` unprofiled `si.prot` wall (3-run avg)** | `29.503 s` | **`29.320 s`** (`29.31–29.34`) | `—` | **`-0.6%`** (**`-14.5%`** vs. `34.30 s`) |
+| **`si64` `nsys` `si.prot` wall** | `29.98 s` (A: `30.93 s`) | **`29.78 s`** | **`30.80 s`** | `-0.7%` / `-0.4%` |
+| **`si64` `>50ms` inter-step gaps** | `2,087.6 ms` (A: `2,069.1 ms`) | **`1,189.6 ms`** | **`1,335.3 ms`** | **`-43.0%` / `-35.5%`** |
+| **`si64` `T_host_gap` (`Wall - T_gpu_kern`)** | `3.528 s` (A: `3.198 s`) | **`3.327 s`** | **`3.060 s`** | **`-5.7%` / `-4.3%`** (**`-58.9%` / `-62.2%`**) |
+| **`si64` `W:FORCE` inter-tile GPU bubbles** | `+0.92..+1.26 ms` × 4 | **`+0.00 ms`** (back-to-back!) | **`+0.00 ms`** | **`-100%`** |
+| **`si64` H2D call count** | `1,111x` | **`1,054x`** | **`1,054x`** | **`-5.1%` (`-57` calls)** |
+| **`si64` Projected H100 wall** | `4.358 s` (A: `4.141 s`) | **`4.157 s`** | **`4.003 s`** | **`-4.6%` / `-3.3%`** (**`-53.8%` / `-55.5%`**) |
+
+### Dual Gate Evaluation
+- **KEPT:** Clears the A100/H100 proxy gate decisively: **`-23.9%` (`si64`) / `-22.0%` (`si216`) `W:FORCE` wall**, **`-100%` `W:FORCE` CPU**, **`-43.0%`** `>50ms` inter-step gaps, **`+0.00 ms`** inter-tile GPU bubbles, **`-0.63 s`** on 3-step `si216`, **`-0.6%`** net GB10 wall (`29.320 s`), and **`-4.6%` / `-3.3%`** projected H100 wall (`4.003 s` Path A, **`-55.5%`** vs. baseline!).
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new` (`exit 0`)
+- [x] `si64` parity vs. PR 17 / CPU: **`|dE| = 0.00e+00 H`, `|dgap| = 0.00e+00 eV`, `max|dF| = 0.00e+00 eV/A`**
+- [x] `si216` parity (3 st): **`|dE| = 0.00e+00 H`** (`E = -21296.76614310 eV`)
+- [x] `compute-sanitizer --tool memcheck`: **`6/6 PASS (0 errors, stop=0)`** (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`)
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`6/6 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`, `si_relax`, `si_soc`, `si_tscan`)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2 VESPAW_GPU_FORCE=1`): **`4/4 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`, `si_relax`)
+- [x] Full default GPU regression suite (`VESPAW_USE_GPU=1`): **`21/21` non-ASE PASS** (11/11 + 10/10)
+
+### Post-PR-18 Top Remaining A100/H100 Bottlenecks (`si64`, `T_host_gap = 3.327 s` / `3.060 s`, `T_H100 = 4.157 s` / `4.003 s`)
+1. **`W:DENMAT` (`1.2 s` CPU / `~152 ms` wall on `si64`) & `W:MOMENTS` (`0.8 s` CPU / `~136 ms` wall on `si64`):** `AUGMENTATION$MOMENTS` still holds `!$omp critical(vespaw_setup)` and calls uncontracted `AUGMENTATION_RHO`; `WAVES$DENMAT` loops serially over `NAT`.
+2. **`VOFRHO` CPU sub-timers on `si64` (`5.0 s` CPU total):** `PAIRP` (`0.9 s`), `XC-POTENTIAL` (`0.8 s`), `FORCE ON PS-CORE` (`0.5 s`), `GRAD-COR-POT` (`0.4 s`), `PLANEWAVE__SUPFFT` (`1.7 s`).
+3. **`W:SPHERE` remaining (`0.57 s` wall / `7.2 s` CPU on `si64`):** `AUGMENTATION_XC` (`DFT3`) and `AUGMENTATION_PSHARTREE`/`AEHARTREE`.
+4. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**

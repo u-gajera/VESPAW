@@ -6394,45 +6394,60 @@ void vespaw_gpu_force_nonlocal(int ngl, int ndim, int nbh, int nat, int npro,
 
   void *d_dedpro = arena_get(SLOT_Y, (size_t)ngl * (size_t)b_pro * sizeof(cuDoubleComplex));
   const cuDoubleComplex *hd_all = (const cuDoubleComplex *)h_dedproj;
+  size_t all_elems = (size_t)nb_eff * (size_t)npro;
+  int use_real_all = (tsuper || is_matrix_real_c8(hd_all, all_elems)) ? 1 : 0;
+  void *d_all = nullptr;
+  if (use_real_all) {
+    dav_sync_pending_pinned();
+    size_t rb_all = all_elems * sizeof(double);
+    double *h_pin = (double *)pinned_get(rb_all);
+    pack_real_c8_to_r8(hd_all, h_pin, all_elems);
+    d_all = arena_get(SLOT_PRO_TMP1, rb_all);
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_all, h_pin, rb_all, cudaMemcpyHostToDevice, g_stream));
+    if (!g_dav_h2d_ev) {
+      VESPAW_CUDA_CHECK(cudaEventCreateWithFlags(&g_dav_h2d_ev, cudaEventDisableTiming));
+    }
+    VESPAW_CUDA_CHECK(cudaEventRecord(g_dav_h2d_ev, g_stream));
+    g_dav_h2d_pending = 1;
+  } else {
+    dav_sync_pending_pinned();
+    size_t cb_all = all_elems * sizeof(cuDoubleComplex);
+    void *h_pin = pinned_get(cb_all);
+    memcpy(h_pin, hd_all, cb_all);
+    d_all = arena_get(SLOT_PRO_TMP1, cb_all);
+    VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_all, h_pin, cb_all, cudaMemcpyHostToDevice, g_stream));
+    if (!g_dav_h2d_ev) {
+      VESPAW_CUDA_CHECK(cudaEventCreateWithFlags(&g_dav_h2d_ev, cudaEventDisableTiming));
+    }
+    VESPAW_CUDA_CHECK(cudaEventRecord(g_dav_h2d_ev, g_stream));
+    g_dav_h2d_pending = 1;
+  }
   double scale = (tsuper ? 4.0 : 2.0) * gweight;
 
   for (int ipro0 = 0; ipro0 < npro; ipro0 += b_pro) {
     int nblk = npro - ipro0;
     if (nblk > b_pro) nblk = b_pro;
-    const cuDoubleComplex *hd_tile = hd_all + (size_t)ipro0 * (size_t)nb_eff;
-    size_t tile_elems = (size_t)nb_eff * (size_t)nblk;
+    size_t off_elems = (size_t)ipro0 * (size_t)nb_eff;
 
-    if (tsuper || is_matrix_real_c8(hd_tile, tile_elems)) {
-      if (g_dav_h2d_pending) {
-        VESPAW_CUDA_CHECK(cudaEventSynchronize(g_dav_h2d_ev));
-        g_dav_h2d_pending = 0;
-      }
-      size_t rb = tile_elems * sizeof(double);
-      double *h_pin = (double *)pinned_get(rb);
-      pack_real_c8_to_r8(hd_tile, h_pin, tile_elems);
-      void *d_tile = arena_get(SLOT_PRO_TMP1, rb);
-      VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_tile, h_pin, rb, cudaMemcpyHostToDevice, g_stream));
-      VESPAW_CUDA_CHECK(cudaEventRecord(g_dav_h2d_ev, g_stream));
-      g_dav_h2d_pending = 1;
+    if (use_real_all) {
+      const double *d_tile = (const double *)d_all + off_elems;
       double one_r = 1.0, zero_r = 0.0;
       VESPAW_CUBLAS_CHECK(cublasDgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                                       2 * ngl, nblk, nb_eff,
                                       &one_r,
                                       (const double *)d_psi, 2 * ngl,
-                                      (const double *)d_tile, nb_eff,
+                                      d_tile, nb_eff,
                                       &zero_r,
                                       (double *)d_dedpro, 2 * ngl));
       ++g_real_gemm_calls;
     } else {
-      size_t cb = tile_elems * sizeof(cuDoubleComplex);
-      void *d_tile = arena_get(SLOT_PRO_TMP1, cb);
-      VESPAW_CUDA_CHECK(cudaMemcpyAsync(d_tile, hd_tile, cb, cudaMemcpyHostToDevice, g_stream));
+      const cuDoubleComplex *d_tile = (const cuDoubleComplex *)d_all + off_elems;
       cuDoubleComplex one = make_cuDoubleComplex(1.0, 0.0), zero = make_cuDoubleComplex(0.0, 0.0);
       VESPAW_CUBLAS_CHECK(cublasZgemm(g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                                       ngl, nblk, nb_eff,
                                       &one,
                                       (const cuDoubleComplex *)d_psi, ngl,
-                                      (const cuDoubleComplex *)d_tile, nb_eff,
+                                      d_tile, nb_eff,
                                       &zero,
                                       (cuDoubleComplex *)d_dedpro, ngl));
     }

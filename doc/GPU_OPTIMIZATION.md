@@ -761,3 +761,14 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **Verification:** **`21/21`** non-ASE default GPU regression cases PASS; **`3/3`** bare-shell CPU check PASS (`si8_gamma`, `si_pbe`, `si_forces`); **`5/5`** `VESPAW_GPU_FORCE=1` PASS (`si8_gamma`, `si_forces`, `si_soc`, `si_tscan`, `si_hybrid`); **`2/2`** 2-rank MPI `FORCE=1` PASS (`si8_gamma`, `si_forces`); `0.00e+00 H` parity on `si64` and `si216`.
 
 
+
+
+### 7.17 PR 18 (`pr18-opt-force-dedproj-and-cache`) — Diagonal-`RLAM0` `WAVES_DEDPROJ` Fast Path & Single-Upload Pipelined GPU Force
+
+- **Changes (`src/vespaw_waves1.f90`, `src/vespaw_gpu_backend.cu`):**
+  - Added an exact $O(NAT \cdot NB \cdot LMNX)$ diagonal-`EPS` fast path in `WAVES_DEDPROJ` (skipping `LAMBDA(NB,NB)` allocation and `WAVES_ADDOPROJ` whenever `THIS%RLAM0` is diagonal, which holds for `CG`/`DAV`/`RMM`/`EDFT`).
+  - Replaced per-tile pinned staging + `cudaEventSynchronize(g_dav_h2d_ev)` stalls in `vespaw_gpu_force_nonlocal` with a single contiguous pinned H2D upload of `h_dedproj` before the tile loop so all `cublasDgemm`/`cublasZgemm` + `kernel_force_pro_reduce` tiles execute back-to-back with zero bubbles.
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it):** `W:FORCE` wall **`0.71 → 0.54 s` (`-23.9%`, CPU `0.1 → 0.0 s`)**; unprofiled wall **`29.503 → 29.320 s` (`-0.6%`, `-14.5%` vs. `34.30 s` baseline)**; `>50ms` gaps **`2,087.6 → 1,189.6 ms` (`-43.0%`)**; inter-tile GPU bubbles **`+0.92..1.26 ms → +0.00 ms`**; `T_host_gap` Path B **`3.528 → 3.327 s` (`-5.7%`)**, Path A **`3.198 → 3.060 s` (`-4.3%`, `-62.2%` vs. baseline)**; projected H100 wall Path B **`4.358 → 4.157 s` (`-4.6%`)**, Path A **`4.141 → 4.003 s` (`-3.3%`, `-55.5%` vs. baseline)**.
+  - **`si216` (3 st):** `W:FORCE` wall **`2.27 → 1.77 s` (`-22.0%`, CPU `0.5 → 0.0 s`)**; total wall **`132.62 → 131.99 s` (`-0.63 s`)**; `|dE| = 0.00e+00 H`.
+  - **Verification:** `compute-sanitizer --tool memcheck` **`6/6 PASS (0 errors, stop=0)`** (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`); **`6/6`** `VESPAW_GPU_FORCE=1` PASS (incl. `si_soc`, `si_tscan`, `si_relax`); **`4/4`** 2-rank MPI `FORCE=1` PASS; **`21/21`** non-ASE default GPU regression cases PASS; `0.00e+00 H` parity on `si64` and `si216`.

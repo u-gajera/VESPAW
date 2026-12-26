@@ -6896,8 +6896,9 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
       COMPLEX(8),ALLOCATABLE  :: OPROJ(:,:,:)
       COMPLEX(8),ALLOCATABLE  :: LAMBDA(:,:)
       REAL(8)                 :: F1,F2
+      LOGICAL(4)              :: TDIAG
       INTEGER(4)              :: IB,IB1,IB2,LMN,IDIM
-      COMPLEX(8)              :: CSVAR
+      COMPLEX(8)              :: CSVAR,CLA,CLB,CL1,CL2
 !     ******************************************************************
                                CALL TRACE$PUSH('WAVES_DEDPROJ')
 !
@@ -6961,18 +6962,58 @@ CALL TIMING$CLOCKOFF('W:HPSI.ADDPRO')
 !     ==================================================================
 !     ==  ADD -DO<P|PSI>LAMBDA*(FI+FJ)/2                              ==
 !     ==================================================================
-      ALLOCATE(LAMBDA(NB,NB))
-      DO IB1=1,NB
-        F1=OCC(IB1)
-        DO IB2=1,NB
-          F2=OCC(IB2)
-          LAMBDA(IB1,IB2)=-EPS(IB1,IB2)*0.5D0*(F1+F2)
-        ENDDO
-      ENDDO
       ALLOCATE(OPROJ(NDIM,NBH,LMNX))
       CALL WAVES_OPROJ(LNX,LOX,DO,NDIM,LMNX,NBH,PROJ,OPROJ)
-      CALL WAVES_ADDOPROJ(LMNX,NDIM,NBH,NB,DEDPROJ,OPROJ,LAMBDA)
-      DEALLOCATE(LAMBDA)
+      TDIAG=.TRUE.
+      DO IB2=1,NB
+        DO IB1=1,NB
+          IF(IB1.NE.IB2.AND.EPS(IB1,IB2).NE.(0.D0,0.D0)) THEN
+            TDIAG=.FALSE.
+            EXIT
+          END IF
+        ENDDO
+        IF(.NOT.TDIAG) EXIT
+      ENDDO
+      IF(TDIAG) THEN
+        IF(TINV.AND.NBH.NE.NB) THEN
+          DO IB=1,NBH
+            IB1=2*IB-1
+            IB2=IB1+1
+            CLA=-EPS(IB1,IB1)*OCC(IB1)
+            CLB=-EPS(IB2,IB2)*OCC(IB2)
+            CL1=0.5D0*(CLA+CLB)
+            CL2=0.5D0*(CLA-CLB)
+            DO LMN=1,LMNX
+              DO IDIM=1,NDIM
+                CSVAR=OPROJ(IDIM,IB,LMN)
+                DEDPROJ(IDIM,IB,LMN)=DEDPROJ(IDIM,IB,LMN) &
+     &                              +CSVAR*CL1+CONJG(CSVAR)*CL2
+              ENDDO
+            ENDDO
+          ENDDO
+        ELSE
+          DO IB=1,NB
+            CL1=-EPS(IB,IB)*OCC(IB)
+            DO LMN=1,LMNX
+              DO IDIM=1,NDIM
+                DEDPROJ(IDIM,IB,LMN)=DEDPROJ(IDIM,IB,LMN) &
+     &                              +OPROJ(IDIM,IB,LMN)*CL1
+              ENDDO
+            ENDDO
+          ENDDO
+        END IF
+      ELSE
+        ALLOCATE(LAMBDA(NB,NB))
+        DO IB1=1,NB
+          F1=OCC(IB1)
+          DO IB2=1,NB
+            F2=OCC(IB2)
+            LAMBDA(IB1,IB2)=-EPS(IB1,IB2)*0.5D0*(F1+F2)
+          ENDDO
+        ENDDO
+        CALL WAVES_ADDOPROJ(LMNX,NDIM,NBH,NB,DEDPROJ,OPROJ,LAMBDA)
+        DEALLOCATE(LAMBDA)
+      END IF
       DEALLOCATE(OPROJ)
                                CALL TRACE$POP
       RETURN
