@@ -1124,6 +1124,29 @@ END IF
       END      
 !
 !     ...................................................................
+      SUBROUTINE RADIAL$WEIGHTS(GID,NR,W)
+!     **  EXACT LINEAR QUADRATURE WEIGHTS W SUCH THAT                     **
+!     **  DOT_PRODUCT(W,F) == RADIAL$INTEGRAL(GID,NR,F,VAL)               **
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN) :: GID
+      INTEGER(4),INTENT(IN) :: NR
+      REAL(8)   ,INTENT(OUT):: W(NR)
+      INTEGER(4)            :: GIDS
+      INTEGER(4)            :: TYPE
+!     ******************************************************************
+      CALL RADIAL_RESOLVE(GID,GIDS,TYPE)
+      IF(TYPE.EQ.1) THEN
+        CALL LOGRADIAL$WEIGHTS(GIDS,NR,W)
+      ELSE IF(TYPE.EQ.2) THEN
+        CALL SHLOGRADIAL$WEIGHTS(GIDS,NR,W)
+      ELSE
+        CALL ERROR$MSG('GRID TYPE NOT RECOGNIZED')
+        CALL ERROR$STOP('RADIAL$WEIGHTS')
+      END IF
+      RETURN
+      END
+!
+!     ...................................................................
       SUBROUTINE RADIAL$DERIVE(GID,NR,F,G)
 !     **                                                                  **
 !     *********************** COPYRIGHT: PETER BLOECHL, GOSLAR 2006 ********
@@ -1803,6 +1826,48 @@ END MODULE SHLOGRADIAL_MODULE
       END      
 !
 !     ...................................................................
+      SUBROUTINE SHLOGRADIAL$WEIGHTS(GID,NR_,W)
+      USE SHLOGRADIAL_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN) :: GID
+      INTEGER(4),INTENT(IN) :: NR_
+      REAL(8)   ,INTENT(OUT):: W(NR_)
+      REAL(8)   ,PARAMETER  :: C0=-31.D0/48.D0
+      REAL(8)   ,PARAMETER  :: C1=+11.D0/48.D0
+      REAL(8)   ,PARAMETER  :: C2= -5.D0/48.D0
+      REAL(8)   ,PARAMETER  :: C3= +1.D0/48.D0
+      REAL(8)               :: RI
+      INTEGER(4)            :: IR
+!     ******************************************************************
+      CALL SHLOGRADIAL_RESOLVE(GID)
+      IF(NR_.NE.NR) THEN
+         CALL ERROR$MSG('INCONSISTENT NUMBER OF GRID POINTS')
+         CALL ERROR$I4VAL('GID',GID)
+         CALL ERROR$I4VAL('NR',NR)
+         CALL ERROR$I4VAL('NR_',NR_)
+         CALL ERROR$STOP('SHLOGRADIAL$WEIGHTS')
+      END IF
+      IF(NR_.LT.10) THEN
+         CALL ERROR$MSG('NUMBER OF MESHPOINTS SMALLER THAN 10')
+         CALL ERROR$STOP('SHLOGRADIAL$WEIGHTS')
+      END IF
+      RI=R1/XEXP
+      DO IR=1,NR
+        RI=RI*XEXP
+        W(IR)=DEX*RI
+      ENDDO
+      W(1)   =W(1)   *(1.D0+C0)
+      W(2)   =W(2)   *(1.D0+C1)
+      W(3)   =W(3)   *(1.D0+C2)
+      W(4)   =W(4)   *(1.D0+C3)
+      W(NR)  =W(NR)  *(1.D0+C0)
+      W(NR-1)=W(NR-1)*(1.D0+C1)
+      W(NR-2)=W(NR-2)*(1.D0+C2)
+      W(NR-3)=W(NR-3)*(1.D0+C3)
+      RETURN
+      END
+!
+!     ...................................................................
       SUBROUTINE SHLOGRADIAL$DERIVE(GID,NR_,F,G)
       USE SHLOGRADIAL_MODULE
       IMPLICIT NONE
@@ -2443,6 +2508,62 @@ END MODULE LOGRADIAL_MODULE
       G(:)=G(:)+SVAR
       RETURN
       END      
+!
+!     ...................................................................
+      SUBROUTINE LOGRADIAL$WEIGHTS(GID,NR_,W)
+      USE LOGRADIAL_MODULE
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN) :: GID
+      INTEGER(4),INTENT(IN) :: NR_
+      REAL(8)   ,INTENT(OUT):: W(NR_)
+      REAL(8)   ,PARAMETER  :: C0=-31.D0/48.D0
+      REAL(8)   ,PARAMETER  :: C1=+11.D0/48.D0
+      REAL(8)   ,PARAMETER  :: C2= -5.D0/48.D0
+      REAL(8)   ,PARAMETER  :: C3= +1.D0/48.D0
+      REAL(8)               :: RI
+      REAL(8)               :: CN(4),RARR(4),EK(4),SVAR
+      INTEGER(4)            :: IR,K
+!     ******************************************************************
+      CALL LOGRADIAL_RESOLVE(GID)
+      IF(NR_.NE.NR) THEN
+        CALL ERROR$MSG('GRID SIZE INCONSISTENT')
+        CALL ERROR$I4VAL('GID',GID)
+        CALL ERROR$I4VAL('NR',NR)
+        CALL ERROR$I4VAL('NR_',NR_)
+        CALL ERROR$STOP('LOGRADIAL$WEIGHTS')
+      END IF
+      IF(NR_.LT.10) THEN
+        CALL ERROR$MSG('NUMBER OF MESHPOINTS SMALLER THAN 10')
+        CALL ERROR$STOP('LOGRADIAL$WEIGHTS')
+      END IF
+      RI=R1/XEXP
+      DO IR=1,NR
+        RI=RI*XEXP
+        W(IR)=DEX*RI
+      ENDDO
+      W(1)   =W(1)   *(1.D0+C0)
+      W(2)   =W(2)   *(1.D0+C1)
+      W(3)   =W(3)   *(1.D0+C2)
+      W(4)   =W(4)   *(1.D0+C3)
+      W(NR)  =W(NR)  *(1.D0+C0)
+      W(NR-1)=W(NR-1)*(1.D0+C1)
+      W(NR-2)=W(NR-2)*(1.D0+C2)
+      W(NR-3)=W(NR-3)*(1.D0+C3)
+!     == EXACT [0, R1] ORIGIN CONTRIBUTION ON POINTS 1..4 ==
+      RI=R1/XEXP
+      DO IR=1,4
+        RI=RI*XEXP
+        RARR(IR)=RI
+      ENDDO
+      DO K=1,4
+        EK(:)=0.D0
+        EK(K)=1.D0
+        CALL RADIAL_POLYNOMIALCOEFFICIENTS(4,RARR,EK,0.D0,CN)
+        SVAR=R1*(CN(1)+R1*(CN(2)*0.5D0+R1*(CN(3)/3.D0+CN(4)*0.25D0*R1)))
+        W(K)=W(K)+SVAR
+      ENDDO
+      RETURN
+      END
 !
 !     ...................................................................
       SUBROUTINE LOGRADIAL$DERIVE(GID,NR_,F,G)

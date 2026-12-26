@@ -749,4 +749,15 @@ Head-to-head results on Si diamond $\Gamma$-point supercells (`EPWPSI=25 Ry`, `C
   - **`si216` (3 st):** Wall `132.90 → 132.78 s`, `|dE| = 0.00e+00 H`, Peak RSS `1,981,208 KB`.
   - **Verification:** `compute-sanitizer --tool memcheck` **`6/6 PASS (0 errors, stop=0)`** (`si64_pathB`, `si64_pathA`, `si8_gamma`, `si_soc`, `si_stress19`, `si_tscan`); **`7/7`** `VESPAW_GPU_FORCE=1` PASS (incl. `si_relax`); **`4/4`** 2-rank MPI `FORCE=1` PASS (incl. `si_relax`); **`21/21`** non-ASE default GPU regression cases PASS; `si.rstrt` restart check PASS; `0.00e+00 H` parity on `si64` (Path B & Path A vs. CPU) and `si216`.
 
+### 7.16 PR 17 (`pr17-opt-sphere-setup-cache`) — Lock-Free Per-Species `W:SPHERE` Cache, Pair-Contracted `RHO`/`EXPECT` & `AUGMENTATION_XC` Fast Path
+
+- **Changes (`src/vespaw_radial.f90`, `src/vespaw_augmentation.f90`, `src/vespaw_waves1.f90`, `src/vespaw_softcore.f90`, `src/vespaw_efg.f90`, `src/vespaw_graphics.f90`):**
+  - Added exact linear radial quadrature weights `RADIAL$WEIGHTS` (`LOGRADIAL$WEIGHTS` / `SHLOGRADIAL$WEIGHTS`).
+  - Added per-species read-only `SPHERE_CACHE` (`AUGMENTATION$PREPARE_SPHERE_CACHE`, called once serially from `WAVES$SPHERE` before the atom loop) eliminating both `!$omp critical(vespaw_setup)` locks, per-atom setup allocations, repeated `AUGMENTATION_EXPANDDA` calls, and redundant frozen-core `COREEXC` evaluations.
+  - Added pair-contracted `AUGMENTATION_RHO_FAST` and `AUGMENTATION_EXPECT_FAST` (replacing `91` separate `RADIAL$INTEGRAL` calls with `NPAIRS × LMRX` dot products), batched energy updates via single `AUGMENTATION_ADD_SPHERE`, guarded `vespaw_sphere_io` locks with active-flag queries (`CORE$ISACTIVE`, `HYPERFINE$ISACTIVE`, `GRAPHICS$IS1CPOTACTIVE`, `EXTERNAL1CPOT$ISACTIVE`), and specialized `AUGMENTATION_XC`/`AUGMENTATION_XC_PREV` for `NSPIN=1, TGRA`.
+- **Verified GB10 & A100/H100 Proxy Deltas (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`):**
+  - **`si64` (19 it):** `W:SPHERE` wall **`0.93 → 0.58 s` (`-37.6%`)**, CPU **`10.2 → 7.2 s` (`-29.4%`)**; unprofiled wall **`29.887 → 29.503 s` (`-1.3%`, `-14.0%` vs. `34.30 s` baseline)**; `>50ms` gaps **`2,439.7 → 2,087.6 ms` (`-14.4%`)**; `T_host_gap` Path B **`3.870 → 3.528 s` (`-8.8%`)**, Path A **`3.584 → 3.198 s` (`-10.8%`, `-60.5%` vs. baseline)**; projected H100 wall Path B **`4.699 → 4.358 s` (`-7.3%`)**, Path A **`4.527 → 4.141 s` (`-8.5%`, `-54.0%` vs. baseline)**.
+  - **`si216` (3 st):** Wall `132.78 → 132.62 s`, `W:SPHERE` CPU **`1.8 → 1.0 s` (`-44.4%`)**, `|dE| = 0.00e+00 H`, Peak RSS `1,986,552 KB`.
+  - **Verification:** **`21/21`** non-ASE default GPU regression cases PASS; **`3/3`** bare-shell CPU check PASS (`si8_gamma`, `si_pbe`, `si_forces`); **`5/5`** `VESPAW_GPU_FORCE=1` PASS (`si8_gamma`, `si_forces`, `si_soc`, `si_tscan`, `si_hybrid`); **`2/2`** 2-rank MPI `FORCE=1` PASS (`si8_gamma`, `si_forces`); `0.00e+00 H` parity on `si64` and `si216`.
+
 

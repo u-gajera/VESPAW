@@ -43,6 +43,15 @@ END MODULE CORE_MODULE
       END
 !
 !     ..................................................................
+      SUBROUTINE CORE$ISACTIVE(TACT)
+      USE CORE_MODULE
+      IMPLICIT NONE
+      LOGICAL(4),INTENT(OUT) :: TACT
+      TACT=TCORESHIFTS.AND.(DEFAULT.OR.(NATOMS.GT.0))
+      RETURN
+      END
+!
+!     ..................................................................
       SUBROUTINE CORE$SETCHA(ID,LEN,VAL)
       USE CORE_MODULE
       IMPLICIT NONE

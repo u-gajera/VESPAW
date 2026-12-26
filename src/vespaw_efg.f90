@@ -125,6 +125,15 @@ END MODULE HYPERFINE_MODULE
       END
 !
 !     ....................................................................
+      SUBROUTINE HYPERFINE$ISACTIVE(TACT)
+      USE HYPERFINE_MODULE
+      IMPLICIT NONE
+      LOGICAL(4),INTENT(OUT) :: TACT
+      TACT=TINI.AND.TON.AND.TWAKE
+      RETURN
+      END
+!
+!     ....................................................................
       SUBROUTINE HYPERFINE$SETL4(ID,VAL)
 !     ********************************************************************
 !     **                                                                **

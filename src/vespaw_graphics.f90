@@ -1825,6 +1825,15 @@ PRINT*,'WRITEWAVEPLOTC TITLE=',TRIM(TITLE),SUM(ABS(WAVE)**2)*DET/REAL(NR1*NR2*NR
       END
 !
 !     ....................................................................
+      SUBROUTINE GRAPHICS$IS1CPOTACTIVE(TACT)
+      USE GRAPHICS_MODULE
+      IMPLICIT NONE
+      LOGICAL(4),INTENT(OUT) :: TACT
+      TACT=TINI.AND.TWAKE.AND.TPOT
+      RETURN
+      END
+!
+!     ....................................................................
       SUBROUTINE GRAPHICS$SET1CPOT(ID,IDENT_,IAT_,GID,NR,NRX_,LMRX,POT)
 !     ********************************************************************
 !     **  USE 1-CENTER POTENTIAL FOR ELECTRIC FIELD GRADIENTS          **
