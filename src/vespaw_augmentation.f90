@@ -409,6 +409,7 @@ END MODULE AUGMENTATION_MODULE
 !     **  COMPENSTATION CHARGE DENSITY                                **
 !     **                                                              **
 !     ****************************************** P.E. BLOECHL, 1991 ****
+      USE AUGMENTATION_MODULE, ONLY: SPHERE_CACHE
       IMPLICIT NONE
       LOGICAL(4),PARAMETER   :: TPR=.FALSE.
       INTEGER(4),INTENT(IN)  :: ISP
@@ -429,6 +430,7 @@ END MODULE AUGMENTATION_MODULE
       INTEGER(4)             :: NFILO
       INTEGER(4)             :: LNX
       INTEGER(4)             :: LMN1,LMN2
+      LOGICAL(4)             :: TCACHED
 !     ******************************************************************
                           CALL TRACE$PUSH('AUGMENTATION$MOMENTS')
 !
@@ -440,54 +442,83 @@ END MODULE AUGMENTATION_MODULE
           WRITE(*,FMT='(9F10.6)')(DENMAT(LMN1,LMN2),LMN2=1,LMNX)
         ENDDO
       END IF
-!     
+!
+      TCACHED=.FALSE.
+      IF(ALLOCATED(SPHERE_CACHE)) THEN
+        IF(ISP.GE.1.AND.ISP.LE.SIZE(SPHERE_CACHE)) THEN
+          IF(SPHERE_CACHE(ISP)%VALID &
+     &       .AND.SPHERE_CACHE(ISP)%LMNX.EQ.LMNX) THEN
+            TCACHED=.TRUE.
+          END IF
+        END IF
+      END IF
+!
+      IF(TCACHED) THEN
+        GID=SPHERE_CACHE(ISP)%GID
+        NR=SPHERE_CACHE(ISP)%NR
+        LNX=SPHERE_CACHE(ISP)%LNX
+        AEZ=SPHERE_CACHE(ISP)%AEZ
+        ALLOCATE(AERHO(NR,LMRX))
+        ALLOCATE(PSRHO(NR,LMRX))
+        CALL AUGMENTATION_RHO_FAST(NR,LNX,SPHERE_CACHE(ISP)%LOX &
+     &       ,SPHERE_CACHE(ISP)%NPAIRS,SPHERE_CACHE(ISP)%PAIR_IDX &
+     &       ,SPHERE_CACHE(ISP)%AEPHI12,LMNX,DENMAT,LMRX,AERHO)
+        CALL AUGMENTATION_RHO_FAST(NR,LNX,SPHERE_CACHE(ISP)%LOX &
+     &       ,SPHERE_CACHE(ISP)%NPAIRS,SPHERE_CACHE(ISP)%PAIR_IDX &
+     &       ,SPHERE_CACHE(ISP)%PSPHI12,LMNX,DENMAT,LMRX,PSRHO)
+        CALL AUGMENTATION_QLM(GID,NR,LMRX,AEZ,SPHERE_CACHE(ISP)%AECORE &
+     &                       ,SPHERE_CACHE(ISP)%PSCORE,AERHO,PSRHO,QLM)
+        DEALLOCATE(AERHO)
+        DEALLOCATE(PSRHO)
+      ELSE
 !     ==================================================================
 !     ==   RECEIVE PARTIAL WAVES FROM SETUP OBJECT                    ==
 !     ==================================================================
 !$omp critical(vespaw_setup)
-      CALL SETUP$ISELECT(ISP)
-      CALL SETUP$GETI4('GID',GID)
-      CALL RADIAL$GETI4(GID,'NR',NR)
+        CALL SETUP$ISELECT(ISP)
+        CALL SETUP$GETI4('GID',GID)
+        CALL RADIAL$GETI4(GID,'NR',NR)
 !
-      CALL SETUP$GETI4('LNX',LNX)
-      ALLOCATE(LOX(LNX))
-      CALL SETUP$GETI4A('LOX',LNX,LOX)
-      ALLOCATE(AEPHI(NR,LNX))
-      ALLOCATE(PSPHI(NR,LNX))
-      CALL SETUP$GETR8A('AEPHI',NR*LNX,AEPHI)
-      CALL SETUP$GETR8A('PSPHI',NR*LNX,PSPHI)
+        CALL SETUP$GETI4('LNX',LNX)
+        ALLOCATE(LOX(LNX))
+        CALL SETUP$GETI4A('LOX',LNX,LOX)
+        ALLOCATE(AEPHI(NR,LNX))
+        ALLOCATE(PSPHI(NR,LNX))
+        CALL SETUP$GETR8A('AEPHI',NR*LNX,AEPHI)
+        CALL SETUP$GETR8A('PSPHI',NR*LNX,PSPHI)
 !
 !     ==================================================================
 !     ==  RECEIVE CORE DENSITY FROM SETUPS OBJECT                     ==
 !     ==  RECEIVE ATOMIC NUMBER FROM ATOMLIST                         ==
 !     ==================================================================
-      ALLOCATE(PSCORE(NR))
-      ALLOCATE(AECORE(NR))
-      CALL SETUP$GETR8A('AECORE',NR,AECORE)
-      CALL SETUP$GETR8A('PSCORE',NR,PSCORE)
-      CALL SETUP$GETR8('AEZ',AEZ)
-      CALL SETUP$UNSELECT()
+        ALLOCATE(PSCORE(NR))
+        ALLOCATE(AECORE(NR))
+        CALL SETUP$GETR8A('AECORE',NR,AECORE)
+        CALL SETUP$GETR8A('PSCORE',NR,PSCORE)
+        CALL SETUP$GETR8('AEZ',AEZ)
+        CALL SETUP$UNSELECT()
 !$omp end critical(vespaw_setup)
 !     
 !     ==================================================================
 !     ==   CALCULATE ONE CENTER CHARGE DENSITY                        ==
 !     ==================================================================
-      ALLOCATE(AERHO(NR,LMRX))
-      ALLOCATE(PSRHO(NR,LMRX))
-      CALL AUGMENTATION_RHO(NR,LNX,LOX,AEPHI,LMNX,DENMAT,LMRX,AERHO)
-      CALL AUGMENTATION_RHO(NR,LNX,LOX,PSPHI,LMNX,DENMAT,LMRX,PSRHO)
-      DEALLOCATE(AEPHI)
-      DEALLOCATE(PSPHI)
-      DEALLOCATE(LOX)
+        ALLOCATE(AERHO(NR,LMRX))
+        ALLOCATE(PSRHO(NR,LMRX))
+        CALL AUGMENTATION_RHO(NR,LNX,LOX,AEPHI,LMNX,DENMAT,LMRX,AERHO)
+        CALL AUGMENTATION_RHO(NR,LNX,LOX,PSPHI,LMNX,DENMAT,LMRX,PSRHO)
+        DEALLOCATE(AEPHI)
+        DEALLOCATE(PSPHI)
+        DEALLOCATE(LOX)
 !     
 !     ==================================================================
 !     ==   CALCULATE ONE MULTIPOLE MOMENTS                            ==
 !     ==================================================================
-      CALL AUGMENTATION_QLM(GID,NR,LMRX,AEZ,AECORE,PSCORE,AERHO,PSRHO,QLM)
-      DEALLOCATE(AERHO)
-      DEALLOCATE(PSRHO)
-      DEALLOCATE(PSCORE)
-      DEALLOCATE(AECORE)
+        CALL AUGMENTATION_QLM(GID,NR,LMRX,AEZ,AECORE,PSCORE,AERHO,PSRHO,QLM)
+        DEALLOCATE(AERHO)
+        DEALLOCATE(PSRHO)
+        DEALLOCATE(PSCORE)
+        DEALLOCATE(AECORE)
+      END IF
       IF(TPR) THEN
         WRITE(*,FMT='(A63)')'MULTIPOLE MOMENTS'
         WRITE(*,FMT='(9E12.5)')QLM(:)

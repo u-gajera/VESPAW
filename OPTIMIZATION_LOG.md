@@ -448,3 +448,46 @@ Analytical **H100 projected wall time** formula:
 2. **`VOFRHO` CPU sub-timers on `si64` (`5.0 s` CPU total):** `PAIRP` (`0.9 s`), `XC-POTENTIAL` (`0.8 s`), `FORCE ON PS-CORE` (`0.5 s`), `GRAD-COR-POT` (`0.4 s`), `PLANEWAVE__SUPFFT` (`1.7 s`).
 3. **`W:SPHERE` remaining (`0.57 s` wall / `7.2 s` CPU on `si64`):** `AUGMENTATION_XC` (`DFT3`) and `AUGMENTATION_PSHARTREE`/`AEHARTREE`.
 4. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**
+
+---
+
+## PR 19 — `pr19-opt-denmat-and-moments` (KEPT)
+- **Compare URL:** `https://github.com/u-gajera/VESPAW/compare/pr18-opt-force-dedproj-and-cache...pr19-opt-denmat-and-moments?expand=1`
+- **Hypothesis (A100/H100 vs. GB10):** `WAVES$DENMAT` looped serially over `NAT`, allocating and copying `PROJ(NDIM,NBH,LMNX)` per atom, stack-allocating `LAGR(NB,NB)` (up to 16 MB/thread for large cells), and running an $O(NBH^2 \cdot NDIM \cdot LMNX)$ loop even when `THIS%RLAM0` is diagonal. Meanwhile `AUGMENTATION$MOMENTS` acquired `!$omp critical(vespaw_setup)` inside `WAVES$MOMENTS`'s parallel loop and called uncontracted `AUGMENTATION_RHO`. Eliminating both removes pure host-side Amdahl floor hidden beneath GB10's FP64 GEMM time and scales directly with `NAT * NBH` on A100/H100.
+- **Files Changed:**
+  - `src/vespaw_waves1.f90`: In `WAVES$DENMAT`, precomputed `IPRO_OF(NAT)`, hoisted `TINV`/`TSUPER`/`NBH`/`NB` validation and exact `TDIAG`/`TDIAG_REAL` detection once per `(IKPT,ISPIN)`, removed per-atom `PROJ` alloc/copy, and parallelized the atom loop with lowercase `!$omp parallel do ... if(NAT.GE.8)`. Added thread-safe `WAVES_DENMAT_FAST` with an exact real outer-product fast path for `TDIAG .AND. TDIAG_REAL .AND. NDIM==1 .AND. TINV .AND. NBH/=NB`, a fused single-`IB` unit-stride diagonal fast path skipping `OCC==0` bands, stride-1 inner loop ordering, and `ALLOCATABLE :: LAGR(:,:)` only in the non-diagonal fallback. In `WAVES$MOMENTS`, prepared `SPHERE_CACHE` before the atom loop and avoided `DENMAT1` copy when `LMNX==LMNXX`.
+  - `src/vespaw_augmentation.f90`: In `AUGMENTATION$MOMENTS`, reused read-only `SPHERE_CACHE(ISP)` (matching `VALID` and `LMNX`) and called pair-contracted `AUGMENTATION_RHO_FAST` instead of holding `!$omp critical(vespaw_setup)` and calling uncontracted `AUGMENTATION_RHO` (full fallback preserved if uncached).
+
+### Before vs. After (`OMP_NUM_THREADS=10 OPENBLAS_NUM_THREADS=10`, DGX Spark GB10 → H100 Projection)
+| Metric | PR 18 Path B (`a41d531`) | PR 19 Path B (default) | PR 19 Path A (`MIN_EIG=256`) | Delta vs. PR 18 (vs. Baseline `70a392d`) |
+|---|---|---|---|---|
+| `si64` avg wall (3 runs) | `29.320 s` | **`29.187 s`** (`[29.20, 29.16, 29.20]`) | `30.62 s` (`nsys`) | **`-0.133 s` (`-0.5%`, `-14.9%` vs. `34.30 s`)** |
+| `si64` `nsys` `si.prot` wall | `29.78 s` / `30.80 s` | **`29.63 s`** | **`30.62 s`** | `-0.15 s` / `-0.18 s` |
+| `si64` `T_host_gap` | `3.327 s` / `3.060 s` | **`3.174 s`** | **`2.879 s`** | **`-4.6%` / `-5.9%` (`-60.8%` / `-64.4%` vs. `8.087 s`)** |
+| `si64` `>50 ms` gaps | `1,453.4 ms (12x)` / `1,503.6 ms (13x)` | **`1,358.6 ms (10x)`** | **`1,256.5 ms (8x)`** | **`-6.5%` / `-16.4%`** |
+| `si64` `W:DENMAT` CPU | `1.1 s` | **`0.0 s`** | — | **`-100%`** |
+| `si64` `W:MOMENTS` CPU | `0.8 s` | **`0.4 s`** | — | **`-50.0%`** |
+| `si64` `H2D+D2H` | `842.09 MiB` / `771.71 MiB` | `842.09 MiB` (`1,054/970`) | `771.71 MiB` (`1,054/1,119`) | unchanged (`-86.2%` / `-87.4%` vs. `6,114.0 MiB`) |
+| `si64` `StreamSync` / `nkern` | `343` / `8,833` | `343` / `8,833` | `492` / `21,945` | unchanged |
+| `si64` Projected H100 wall | `4.157 s` / `4.005 s` | **`4.004 s`** | **`3.825 s`** | **`-3.7%` / `-4.5%` (`-55.5%` / `-57.5%` vs. `9.002 s`)** |
+| `si216` wall / `TIMESTEP` (3 st) | `131.99 s` / `81.24 s` | **`131.33 s` / `80.84 s`** | — | **`-0.66 s` / `-0.40 s`** |
+| `si216` `W:DENMAT` CPU | `0.3 s` | **`0.0 s`** | — | **`-100%`** |
+| `si216` peak RSS | `1,986,552 KB` | **`1,980,624 KB`** | — | `-5.9 MB` |
+
+### Decision
+- **KEPT:** Decisively clears the A100/H100 host-gap proxy gate: **`-100%` `W:DENMAT` CPU** on both `si64` (`1.1 → 0.0 s`) and `si216` (`0.3 → 0.0 s`), **`-50.0%` `W:MOMENTS` CPU** on `si64` (`0.8 → 0.4 s`), **`-16.4%` `>50 ms` gaps** (Path A), **`-4.6%` / `-5.9%` `T_host_gap`**, **`-0.5%` GB10 wall (`si64` and `si216`)**, and **`-3.7%` / `-4.5%` projected H100 wall** (`3.825 s` Path A, **`-57.5%`** vs. baseline).
+
+### Verification Checklist
+- [x] `make -j8 fast_new && make -j8 fast_parallel_new`: clean exit 0
+- [x] `si64` CPU vs. GPU parity (`VESPAW_USE_GPU=0` `142.12 s` vs. Path B `29.20 s` vs. Path A `30.62 s`): **`|dE| = 0.00e+00 H`, `|dgap| = 0.00e+00 eV`, `max|dF| = 0.00e+00 eV/A`**
+- [x] `si216` parity (vs. PR 18): **`|dE| = 0.00e+00 H`, `|dgap| = 0.00e+00 eV`, `max|dF| = 0.00e+00 eV/A`**
+- [x] Full default GPU regression suite (`VESPAW_USE_GPU=1`): **`21/21` non-ASE PASS** (`yaml_frontend`/`yaml_raw` skipped due to missing optional `ase`)
+- [x] Bare-shell CPU check (`VESPAW_USE_GPU=0`, threads unset): **`3/3 PASS`** (`si_pbe`, `si8_gamma`, `si_forces`)
+- [x] Forced GPU mode (`VESPAW_GPU_FORCE=1`): **`5/5 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`, `si_tscan`, `si_soc`)
+- [x] 2-rank MPI parity (`VESPAW_REGRESSION_NP=2 VESPAW_GPU_FORCE=1`): **`3/3 PASS`** (`si8_gamma`, `si_forces`, `si_hybrid`)
+
+### Post-PR-19 Top Remaining A100/H100 Bottlenecks (`si64`, `T_host_gap = 3.174 s` / `2.879 s`, `T_H100 = 4.004 s` / `3.825 s`)
+1. **`si216` `W:EXPECT` / `WAVES_OVERLAP` / `PLANEWAVE$SCALARPRODUCT('-', ...)` (`5.6–5.7 s` CPU = 9% of SCF over 3 steps!):** `PLANEWAVE$SCALARPRODUCT` falls back to CPU on `ID='-'`, triggers `VESPAW$GPU_PSI_SYNC_HOST()`, and runs an $O(N_2 \cdot N_{GL} \cdot N_1)$ `INVERTG` loop on CPU.
+2. **`VOFRHO` CPU sub-timers on `si64` (`5.0 s` CPU total):** `PLANEWAVE__SUPFFT` (`1.7 s`), `PAIRP` (`0.8 s`), `XC-POTENTIAL` (`0.8 s`), `FORCE ON PS-CORE` (`0.5 s`), `GRAD-COR-POT` (`0.4 s`).
+3. **`W:SPHERE` remaining (`0.57 s` wall / `8.4 s` CPU on `si64`):** `AUGMENTATION_XC` (`DFT3`) and `AUGMENTATION_PSHARTREE`/`AEHARTREE`.
+4. **Hardcoded `TTEST=.TRUE.` / `LMTO_LOCNATORB()` in `src/vespaw_lmto.f90:4583`, GPU `RMM_DIIS_BLOCK_SWEEP`, and Step 4.1 multi-GPU single-Gamma CUDA-aware MPI (`MPE$TRANSPOSE_DEVC8`, `MPE$COMBINE_DEVC8`).**

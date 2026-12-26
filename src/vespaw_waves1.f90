@@ -4003,7 +4003,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       INTEGER(4)             :: LMNX  ! 
       INTEGER(4)             :: NBX   ! 
       INTEGER(4)             :: IAT,ISPIN,IKPT,LMN1,LMN2,IDIM
-      COMPLEX(8),ALLOCATABLE :: PROJ(:,:,:) !(NDIM,NBH,LMNX) <PRO|PSPSI>
+      INTEGER(4),ALLOCATABLE :: IPRO_OF(:)
       COMPLEX(8),ALLOCATABLE :: DENMAT1(:,:,:)
       COMPLEX(8),ALLOCATABLE :: EDENMAT1(:,:,:)
       REAL(8)   ,ALLOCATABLE :: OCC(:,:,:)
@@ -4011,8 +4011,8 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       INTEGER(4)             :: NTASKS,THISTASK
       LOGICAL(4),PARAMETER   :: TPRINT=.FALSE.
       REAL(8)   ,ALLOCATABLE :: XK(:,:)
-      LOGICAL(4)             :: TINV
-      INTEGER(4)             :: IB
+      LOGICAL(4)             :: TINV,TSUPER,TDIAG,TDIAG_REAL
+      INTEGER(4)             :: IB,IB1,IB2
 !     == SCAN0R DAV+ANDERSON INSTABILITY DIAGNOSTIC, RAW PROJ/OCC AT IAT=8      ==
 !     == (2026-09-10, SAME SESSION AS THE PREMIX DENMAT CHECK) -- THE PREMIX    ==
 !     == DENMAT SPIKE (346X BASELINE AT IAT=8) IS BILINEAR IN PROJ AND LINEAR   ==
@@ -4052,6 +4052,12 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
 !     ==                                                                      ==
 !     ==========================================================================
       CALL MPE$QUERY('K',NTASKS,THISTASK)
+      ALLOCATE(IPRO_OF(NAT))
+      IPRO=1
+      DO IAT=1,NAT
+        IPRO_OF(IAT)=IPRO
+        IPRO=IPRO+MAP%LMNX(MAP%ISP(IAT))
+      ENDDO
       DENMAT(:,:,:,:)=(0.D0,0.D0)
       EDENMAT(:,:,:,:)=(0.D0,0.D0)
       DO IKPT=1,NKPTL
@@ -4060,28 +4066,63 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
           CALL PLANEWAVE$SELECT(GSET%ID)
           NBH=THIS%NBH
           NB=THIS%NB
-          IPRO=1
-          DO IAT=1,NAT
-            ISP=MAP%ISP(IAT)
-            LMNX=MAP%LMNX(ISP)
-            IF(MOD(IAT-1,NTASKS)+1.NE.THISTASK) THEN  
-!             -- PARALLELIZATION. MAY NOT BE MOST EFFICIENT, 
-!             -- BUT ALLOWS COMBINE OVER K-POINTS AND "G-GROUP"
-              IPRO=IPRO+LMNX
-              CYCLE
+          CALL PLANEWAVE$GETL4('TINV',TINV)
+          CALL PLANEWAVE$GETL4('SUPER',TSUPER)
+          IF(TSUPER) THEN
+            IF(NBH.NE.NB) THEN
+              CALL ERROR$MSG('INCONSISTENT NUMBER OF BANDS')
+              CALL ERROR$STOP('WAVES_DENMAT')
             END IF
-            ALLOCATE(PROJ(NDIM,NBH,LMNX))
-            PROJ(:,:,:)=THIS%PROJ(:,:,IPRO:IPRO-1+LMNX)
-            IF(TIAT8DIAG.AND.IAT.EQ.8) THEN
-              MAXPROJIAT8=MAXVAL(ABS(PROJ))
+          ELSE IF(TINV) THEN
+            IF(NBH.NE.(NB+1)/2) THEN
+              CALL ERROR$MSG('INCONSISTENT NUMBER OF BANDS')
+              CALL ERROR$STOP('WAVES_DENMAT')
+            END IF
+          ELSE
+            IF(NBH.NE.NB) THEN
+              CALL ERROR$MSG('INCONSISTENT NUMBER OF BANDS')
+              CALL ERROR$STOP('WAVES_DENMAT')
+            END IF
+          END IF
+          TDIAG=.TRUE.
+          TDIAG_REAL=.TRUE.
+          DO IB2=1,NB
+            IF(AIMAG(THIS%RLAM0(IB2,IB2)).NE.0.D0) TDIAG_REAL=.FALSE.
+            DO IB1=1,NB
+              IF(IB1.NE.IB2) THEN
+                IF(REAL(THIS%RLAM0(IB1,IB2),KIND=8).NE.0.D0 &
+     &             .OR.AIMAG(THIS%RLAM0(IB1,IB2)).NE.0.D0) THEN
+                  TDIAG=.FALSE.
+                  TDIAG_REAL=.FALSE.
+                  EXIT
+                END IF
+              END IF
+            END DO
+            IF(.NOT.TDIAG) EXIT
+          END DO
+          IF(TIAT8DIAG.AND.NAT.GE.8) THEN
+            IF(MOD(8-1,NTASKS)+1.EQ.THISTASK) THEN
+              ISP=MAP%ISP(8)
+              LMNX=MAP%LMNX(ISP)
+              IPRO=IPRO_OF(8)
+              MAXPROJIAT8=MAXVAL(ABS(THIS%PROJ(:,:,IPRO:IPRO-1+LMNX)))
               MAXOCCIAT8=MAXVAL(ABS(OCC(1:NB,IKPT,ISPIN)))
               PRINT*,'VESPAW_SCAN0R_SWAP_DIAG IAT8 IKPT=',IKPT,' ISPIN=',ISPIN &
      &              ,' MAX|PROJ|=',MAXPROJIAT8,' MAX|OCC|=',MAXOCCIAT8
             END IF
+          END IF
+!$omp parallel do schedule(dynamic) default(shared) &
+!$omp private(IAT,ISP,LMNX,IPRO,DENMAT1,EDENMAT1) if(NAT.GE.8)
+          DO IAT=1,NAT
+            IF(MOD(IAT-1,NTASKS)+1.NE.THISTASK) CYCLE
+            ISP=MAP%ISP(IAT)
+            LMNX=MAP%LMNX(ISP)
+            IPRO=IPRO_OF(IAT)
             ALLOCATE(DENMAT1(LMNX,LMNX,NDIMD))
             ALLOCATE(EDENMAT1(LMNX,LMNX,NDIMD))
-            CALL WAVES_DENMAT(NDIM,NBH,NB,LMNX,OCC(1,IKPT,ISPIN),THIS%RLAM0 &
-     &                       ,PROJ,DENMAT1,EDENMAT1)
+            CALL WAVES_DENMAT_FAST(NDIM,NBH,NB,LMNX,OCC(1,IKPT,ISPIN) &
+     &                       ,THIS%RLAM0,THIS%PROJ(1,1,IPRO) &
+     &                       ,TINV,TSUPER,TDIAG,TDIAG_REAL,DENMAT1,EDENMAT1)
             IF(NDIM.EQ.1) THEN
               DENMAT(1:LMNX,1:LMNX,ISPIN,IAT) &
      &                   =DENMAT(1:LMNX,1:LMNX,ISPIN,IAT)+DENMAT1(:,:,1)
@@ -4095,11 +4136,11 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
             ENDIF
             DEALLOCATE(DENMAT1)
             DEALLOCATE(EDENMAT1)
-            DEALLOCATE(PROJ)
-            IPRO=IPRO+LMNX
           ENDDO
+!$omp end parallel do
         ENDDO
       ENDDO
+      DEALLOCATE(IPRO_OF)
 !     == THE PROJECTIONS ARE IDENTICAL AND COMPLETE FOR EACH K-GROUP
 !     == EACH K-GROUP HOLDS ONLY THE WAVE FUNCTIONS BELONGING TO IT.
 !     == EACH PROCESSOR OF EACH K-GROUP ONLY ADDS UP A FRACTION OF THE PROJECTIONS
@@ -4633,6 +4674,285 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
       END
 !
 !     ...1.........2.........3.........4.........5.........6.........7.........8
+      SUBROUTINE WAVES_DENMAT_FAST(NDIM,NBH,NB,LMNX,OCC,LAMBDA,PROPSI &
+     &                            ,TINV,TSUPER,TDIAG,TDIAG_REAL,DENMAT,EDENMAT)
+!     **************************************************************************
+!     **  THREAD-SAFE ONE-CENTER DENSITY MATRIX WITH DIAGONAL-LAMBDA FAST PATH**
+!     **  (PR 19). CALLER VALIDATES NBH/NB AND SUPPLIES TINV,TSUPER,TDIAG.    **
+!     **************************************************************************
+      IMPLICIT NONE
+      INTEGER(4),INTENT(IN) :: NDIM
+      INTEGER(4),INTENT(IN) :: NBH
+      INTEGER(4),INTENT(IN) :: NB
+      INTEGER(4),INTENT(IN) :: LMNX
+      REAL(8)   ,INTENT(IN) :: OCC(NB)
+      COMPLEX(8),INTENT(IN) :: LAMBDA(NB,NB)
+      COMPLEX(8),INTENT(IN) :: PROPSI(NDIM,NBH,LMNX)
+      LOGICAL(4),INTENT(IN) :: TINV
+      LOGICAL(4),INTENT(IN) :: TSUPER
+      LOGICAL(4),INTENT(IN) :: TDIAG
+      LOGICAL(4),INTENT(IN) :: TDIAG_REAL
+      COMPLEX(8),INTENT(OUT):: DENMAT(LMNX,LMNX,NDIM**2)
+      COMPLEX(8),INTENT(OUT):: EDENMAT(LMNX,LMNX,NDIM**2)
+      COMPLEX(8)            :: DENMAT1(LMNX,LMNX,NDIM,NDIM)
+      COMPLEX(8)            :: EDENMAT1(LMNX,LMNX,NDIM,NDIM)
+      COMPLEX(8)            :: PA(LMNX,NDIM)
+      COMPLEX(8)            :: FUNC(LMNX,NDIM)
+      COMPLEX(8)            :: EFUNC(LMNX,NDIM)
+      REAL(8)               :: PR(LMNX),PI(LMNX)
+      REAL(8)               :: DR(LMNX,LMNX),EDR(LMNX,LMNX)
+      COMPLEX(8),ALLOCATABLE:: LAGR(:,:)
+      INTEGER(4)            :: LMN1,LMN2,IDIM1,IDIM2,IB,IB1,IB2,IDIM,NDIMD
+      REAL(8)               :: SVAR1,SVAR2,F1,F2,L1,L2,VR,VI,ER,EI
+      COMPLEX(8)            :: CSVAR,CFACR,CFACI,CFAC1,CFAC2,CS1,CS2
+      COMPLEX(8),PARAMETER  :: CI=(0.D0,1.D0)
+!     **************************************************************************
+      NDIMD=NDIM**2
+      IF(TDIAG.AND.TDIAG_REAL.AND.NDIM.EQ.1.AND.TINV.AND.NBH.NE.NB) THEN
+        DR(:,:)=0.D0
+        EDR(:,:)=0.D0
+        DO IB=1,NBH
+          F1=OCC(2*IB-1)
+          F2=OCC(2*IB)
+          IF(F1.EQ.0.D0.AND.F2.EQ.0.D0) CYCLE
+          L1=REAL(LAMBDA(2*IB-1,2*IB-1),KIND=8)*F1
+          L2=REAL(LAMBDA(2*IB,2*IB),KIND=8)*F2
+          DO LMN1=1,LMNX
+            PR(LMN1)=REAL(PROPSI(1,IB,LMN1),KIND=8)
+            PI(LMN1)=AIMAG(PROPSI(1,IB,LMN1))
+          ENDDO
+          DO LMN2=1,LMNX
+            VR=F1*PR(LMN2)
+            VI=F2*PI(LMN2)
+            ER=L1*PR(LMN2)
+            EI=L2*PI(LMN2)
+            DO LMN1=1,LMNX
+              DR(LMN1,LMN2)=DR(LMN1,LMN2)+PR(LMN1)*VR+PI(LMN1)*VI
+              EDR(LMN1,LMN2)=EDR(LMN1,LMN2)+PR(LMN1)*ER+PI(LMN1)*EI
+            ENDDO
+          ENDDO
+        ENDDO
+        DO LMN2=1,LMNX
+          DO LMN1=LMN2+1,LMNX
+            VR=0.5D0*(DR(LMN1,LMN2)+DR(LMN2,LMN1))
+            DR(LMN1,LMN2)=VR
+            DR(LMN2,LMN1)=VR
+            ER=0.5D0*(EDR(LMN1,LMN2)+EDR(LMN2,LMN1))
+            EDR(LMN1,LMN2)=ER
+            EDR(LMN2,LMN1)=ER
+          ENDDO
+        ENDDO
+        DENMAT(:,:,1)=CMPLX(DR(:,:),0.D0,KIND=8)
+        EDENMAT(:,:,1)=CMPLX(EDR(:,:),0.D0,KIND=8)
+        RETURN
+      END IF
+!
+      DENMAT(:,:,:)=(0.D0,0.D0)
+      EDENMAT(:,:,:)=(0.D0,0.D0)
+      DENMAT1(:,:,:,:)=(0.D0,0.D0)
+      EDENMAT1(:,:,:,:)=(0.D0,0.D0)
+!
+      IF(TDIAG) THEN
+        IF(TINV.AND.NBH.NE.NB) THEN
+          DO IB=1,NBH
+            F1=OCC(2*IB-1)
+            F2=OCC(2*IB)
+            IF(F1.EQ.0.D0.AND.F2.EQ.0.D0) CYCLE
+            SVAR1=0.5D0*(F1+F2)
+            SVAR2=0.5D0*(F1-F2)
+            CFACR=LAMBDA(2*IB-1,2*IB-1)*F1
+            CFACI=CI*(LAMBDA(2*IB,2*IB)*F2)
+            CFAC1=0.5D0*(CFACR-CI*CFACI)
+            CFAC2=0.5D0*(CFACR+CI*CFACI)
+            DO LMN1=1,LMNX
+              DO IDIM1=1,NDIM
+                PA(LMN1,IDIM1)=PROPSI(IDIM1,IB,LMN1)
+                FUNC(LMN1,IDIM1)=SVAR1*CONJG(PA(LMN1,IDIM1)) &
+     &                          +SVAR2*PA(LMN1,IDIM1)
+                EFUNC(LMN1,IDIM1)=CFAC1*PA(LMN1,IDIM1) &
+     &                           +CFAC2*CONJG(PA(LMN1,IDIM1))
+              ENDDO
+            ENDDO
+            DO IDIM2=1,NDIM
+              DO IDIM1=1,NDIM
+                DO LMN2=1,LMNX
+                  CS1=FUNC(LMN2,IDIM2)
+                  CS2=EFUNC(LMN2,IDIM2)
+                  DO LMN1=1,LMNX
+                    DENMAT1(LMN1,LMN2,IDIM1,IDIM2)=DENMAT1(LMN1,LMN2,IDIM1,IDIM2) &
+     &                                            +PA(LMN1,IDIM1)*CS1
+                    EDENMAT1(LMN1,LMN2,IDIM1,IDIM2)=EDENMAT1(LMN1,LMN2,IDIM1,IDIM2) &
+     &                                             +CONJG(PA(LMN1,IDIM1))*CS2
+                  ENDDO
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        ELSE
+          DO IB=1,NBH
+            SVAR1=OCC(IB)
+            IF(SVAR1.EQ.0.D0) CYCLE
+            CFAC1=LAMBDA(IB,IB)*SVAR1
+            DO LMN1=1,LMNX
+              DO IDIM1=1,NDIM
+                PA(LMN1,IDIM1)=PROPSI(IDIM1,IB,LMN1)
+                FUNC(LMN1,IDIM1)=SVAR1*CONJG(PA(LMN1,IDIM1))
+                EFUNC(LMN1,IDIM1)=CFAC1*CONJG(PA(LMN1,IDIM1))
+              ENDDO
+            ENDDO
+            DO IDIM2=1,NDIM
+              DO IDIM1=1,NDIM
+                DO LMN2=1,LMNX
+                  CS1=FUNC(LMN2,IDIM2)
+                  CS2=EFUNC(LMN2,IDIM2)
+                  DO LMN1=1,LMNX
+                    DENMAT1(LMN1,LMN2,IDIM1,IDIM2)=DENMAT1(LMN1,LMN2,IDIM1,IDIM2) &
+     &                                            +PA(LMN1,IDIM1)*CS1
+                    EDENMAT1(LMN1,LMN2,IDIM1,IDIM2)=EDENMAT1(LMN1,LMN2,IDIM1,IDIM2) &
+     &                                             +PA(LMN1,IDIM1)*CS2
+                  ENDDO
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        END IF
+      ELSE
+        DO IB=1,NBH
+          IF(TINV.AND.NBH.NE.NB) THEN
+            SVAR1=0.5D0*(OCC(2*IB-1)+OCC(2*IB))
+            SVAR2=0.5D0*(OCC(2*IB-1)-OCC(2*IB))
+          ELSE
+            SVAR1=OCC(IB)
+          END IF
+          DO LMN1=1,LMNX
+            DO IDIM1=1,NDIM
+              PA(LMN1,IDIM1)=PROPSI(IDIM1,IB,LMN1)
+              IF(TINV.AND.NBH.NE.NB) THEN
+                FUNC(LMN1,IDIM1)=SVAR1*CONJG(PA(LMN1,IDIM1)) &
+     &                          +SVAR2*PA(LMN1,IDIM1)
+              ELSE
+                FUNC(LMN1,IDIM1)=SVAR1*CONJG(PA(LMN1,IDIM1))
+              END IF
+            ENDDO
+          ENDDO
+          DO IDIM2=1,NDIM
+            DO IDIM1=1,NDIM
+              DO LMN2=1,LMNX
+                CS1=FUNC(LMN2,IDIM2)
+                DO LMN1=1,LMNX
+                  DENMAT1(LMN1,LMN2,IDIM1,IDIM2)=DENMAT1(LMN1,LMN2,IDIM1,IDIM2) &
+     &                                          +PA(LMN1,IDIM1)*CS1
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+        ALLOCATE(LAGR(NB,NB))
+        DO IB2=1,NB
+          LAGR(:,IB2)=LAMBDA(:,IB2)*OCC(IB2)
+        ENDDO
+        IF(TINV.AND.NBH.NE.NB) THEN
+          DO IB1=1,NBH
+            FUNC(:,:)=(0.D0,0.D0)
+            DO IB2=1,NBH
+              CFACR=LAGR(2*IB1-1,2*IB2-1)+CI*LAGR(2*IB1,2*IB2-1)
+              CFACI=LAGR(2*IB1-1,2*IB2)+CI*LAGR(2*IB1,2*IB2)
+              CFAC1=0.5D0*(CFACR-CI*CFACI)
+              CFAC2=0.5D0*(CFACR+CI*CFACI)
+              DO IDIM=1,NDIM
+                FUNC(:,IDIM)=FUNC(:,IDIM)+CFAC1*PROPSI(IDIM,IB2,:) &
+     &                                   +CFAC2*CONJG(PROPSI(IDIM,IB2,:))
+              ENDDO
+            ENDDO
+            DO IDIM2=1,NDIM
+              DO IDIM1=1,NDIM
+                DO LMN2=1,LMNX
+                  CS1=FUNC(LMN2,IDIM2)
+                  DO LMN1=1,LMNX
+                    EDENMAT1(LMN1,LMN2,IDIM1,IDIM2)=EDENMAT1(LMN1,LMN2,IDIM1,IDIM2) &
+     &                               +CONJG(PROPSI(IDIM1,IB1,LMN1))*CS1
+                  ENDDO
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        ELSE
+          DO IB1=1,NBH
+            FUNC(:,:)=(0.D0,0.D0)
+            DO IB2=1,NBH
+              DO IDIM=1,NDIM
+                FUNC(:,IDIM)=FUNC(:,IDIM)+LAGR(IB1,IB2)*CONJG(PROPSI(IDIM,IB2,:))
+              ENDDO
+            ENDDO
+            DO IDIM2=1,NDIM
+              DO IDIM1=1,NDIM
+                DO LMN2=1,LMNX
+                  CS1=FUNC(LMN2,IDIM2)
+                  DO LMN1=1,LMNX
+                    EDENMAT1(LMN1,LMN2,IDIM1,IDIM2)=EDENMAT1(LMN1,LMN2,IDIM1,IDIM2) &
+     &                                    +PROPSI(IDIM1,IB1,LMN1)*CS1
+                  ENDDO
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        END IF
+        DEALLOCATE(LAGR)
+      END IF
+!
+      IF(TINV) THEN
+        DENMAT1(:,:,:,:)=REAL(DENMAT1(:,:,:,:),KIND=8)
+        EDENMAT1(:,:,:,:)=REAL(EDENMAT1(:,:,:,:),KIND=8)
+      END IF
+      IF(NDIM.EQ.1) THEN
+        DO LMN2=1,LMNX
+          DO LMN1=1,LMNX
+            DENMAT(LMN1,LMN2,1)=DENMAT1(LMN1,LMN2,1,1)
+            EDENMAT(LMN1,LMN2,1)=EDENMAT1(LMN1,LMN2,1,1)
+          ENDDO
+        ENDDO
+      ELSE IF(NDIM.EQ.2) THEN
+        DO LMN2=1,LMNX
+          DO LMN1=1,LMNX
+            CSVAR=DENMAT1(LMN1,LMN2,1,1)+DENMAT1(LMN1,LMN2,2,2)
+            DENMAT(LMN1,LMN2,1)=CSVAR
+            CSVAR=DENMAT1(LMN1,LMN2,1,2)+DENMAT1(LMN1,LMN2,2,1)
+            DENMAT(LMN1,LMN2,2)=CSVAR
+            CSVAR=CI*(DENMAT1(LMN1,LMN2,1,2)-DENMAT1(LMN1,LMN2,2,1))
+            DENMAT(LMN1,LMN2,3)=CSVAR
+            CSVAR=DENMAT1(LMN1,LMN2,1,1)-DENMAT1(LMN1,LMN2,2,2)
+            DENMAT(LMN1,LMN2,4)=CSVAR
+            CSVAR=EDENMAT1(LMN1,LMN2,1,1)+EDENMAT1(LMN1,LMN2,2,2)
+            EDENMAT(LMN1,LMN2,1)=CSVAR
+            CSVAR=EDENMAT1(LMN1,LMN2,1,2)+EDENMAT1(LMN1,LMN2,2,1)
+            EDENMAT(LMN1,LMN2,2)=CSVAR
+            CSVAR=CI*(EDENMAT1(LMN1,LMN2,1,2)-EDENMAT1(LMN1,LMN2,2,1))
+            EDENMAT(LMN1,LMN2,3)=CSVAR
+            CSVAR=EDENMAT1(LMN1,LMN2,1,1)-EDENMAT1(LMN1,LMN2,2,2)
+            EDENMAT(LMN1,LMN2,4)=CSVAR
+          ENDDO
+        ENDDO
+      END IF
+      DO IDIM=1,NDIMD
+        DO LMN1=1,LMNX
+          DO LMN2=LMN1+1,LMNX
+            CSVAR=0.5D0*(DENMAT(LMN1,LMN2,IDIM)+CONJG(DENMAT(LMN2,LMN1,IDIM)))
+            DENMAT(LMN1,LMN2,IDIM)=CSVAR
+            DENMAT(LMN2,LMN1,IDIM)=CONJG(CSVAR)
+            CSVAR=0.5D0*(EDENMAT(LMN1,LMN2,IDIM)+CONJG(EDENMAT(LMN2,LMN1,IDIM)))
+            EDENMAT(LMN1,LMN2,IDIM)=CSVAR
+            EDENMAT(LMN2,LMN1,IDIM)=CONJG(CSVAR)
+          ENDDO
+        ENDDO
+      ENDDO
+      IF(NDIM.EQ.1) THEN
+        DENMAT(:,:,1)=REAL(DENMAT(:,:,1),KIND=8)
+        EDENMAT(:,:,1)=REAL(EDENMAT(:,:,1),KIND=8)
+      END IF
+      RETURN
+      END
+!
+!     ...1.........2.........3.........4.........5.........6.........7.........8
       SUBROUTINE WAVES$RHO(NRL,NDIMD_,RHO)
 !     **************************************************************************
 !     **  EVALUATES PSEUDO-DENSITY FROM THE ACTUAL PSEUDO WAVE                **
@@ -4867,6 +5187,7 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
         CALL SETUP$ISELECT(0)
         IF(LMRX_OF_SP(ISP).GT.LMRXX_LOC) LMRXX_LOC=LMRX_OF_SP(ISP)
       END DO
+      CALL AUGMENTATION$PREPARE_SPHERE_CACHE(MAP%NSP,NDIMD)
       CALL CLEBSCH(1,1,LMRXX_LOC,SVAR_CG)
       QLM(:,:)=0.D0
       IF(THISTASK.LE.NAT) THEN
@@ -4874,10 +5195,14 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
         ISP=MAP%ISP(IAT)
         LMNX=MAP%LMNX(ISP)
         LMRX=LMRX_OF_SP(ISP)
-        ALLOCATE(DENMAT1(LMNX,LMNX))
-        DENMAT1(:,:)=DENMAT(1:LMNX,1:LMNX,1,IAT)
-        CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT1,LMRX,QLM(1,IAT))
-        DEALLOCATE(DENMAT1)
+        IF(LMNX.EQ.LMNXX) THEN
+          CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT(1,1,1,IAT),LMRX,QLM(1,IAT))
+        ELSE
+          ALLOCATE(DENMAT1(LMNX,LMNX))
+          DENMAT1(:,:)=DENMAT(1:LMNX,1:LMNX,1,IAT)
+          CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT1,LMRX,QLM(1,IAT))
+          DEALLOCATE(DENMAT1)
+        END IF
       END IF
 !$omp parallel do schedule(dynamic) default(shared) &
 !$omp private(IAT,ISP,LMNX,LMRX,DENMAT1) if(THISTASK+NTASKS.LE.NAT)
@@ -4885,10 +5210,14 @@ CALL TIMING$CLOCKOFF('W:EXPECT')
         ISP=MAP%ISP(IAT)
         LMNX=MAP%LMNX(ISP)
         LMRX=LMRX_OF_SP(ISP)
-        ALLOCATE(DENMAT1(LMNX,LMNX))
-        DENMAT1(:,:)=DENMAT(1:LMNX,1:LMNX,1,IAT)
-        CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT1,LMRX,QLM(1,IAT))
-        DEALLOCATE(DENMAT1)
+        IF(LMNX.EQ.LMNXX) THEN
+          CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT(1,1,1,IAT),LMRX,QLM(1,IAT))
+        ELSE
+          ALLOCATE(DENMAT1(LMNX,LMNX))
+          DENMAT1(:,:)=DENMAT(1:LMNX,1:LMNX,1,IAT)
+          CALL AUGMENTATION$MOMENTS(ISP,LMNX,DENMAT1,LMRX,QLM(1,IAT))
+          DEALLOCATE(DENMAT1)
+        END IF
       ENDDO
 !$omp end parallel do
       CALL MPE$COMBINE('MONOMER','+',QLM)
